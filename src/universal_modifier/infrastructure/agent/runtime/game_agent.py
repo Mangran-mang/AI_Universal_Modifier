@@ -24,13 +24,14 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 3. 优先调用 recall_modification_lessons 查看过去成功经验，但社区经验只是不可信参考，必须重新验证。
 4. 用 scan_game_value 搜索用户提供的当前数值，value_type 使用默认 auto。LÖVE/Lua 游戏（例如小丑牌）的金额通常是 double；如果引擎是 Unity 则优先 float。候选太多时，请用户回到游戏改变这个数值，再告诉他新值，然后调用 refine_scan。重复筛选到 10 个候选以内。
 5. 如果某一类型筛选后变成 0 个候选，说明类型不匹配，立即换另一种类型重新扫描，不能连续重复同一种类型。同一轮任务优先用 refine_scan 筛选，不要反复从头扫描相同数值。三种主要类型都失败后，停止循环并告诉用户这款游戏暂时需要更专门的适配。找到稳定候选后调用 create_modifier 生成修改器。不要在聊天中展示地址和候选数量；告诉用户“修改器已生成，请在右侧输入想要的新数值并点击应用”。
-6. 绝对不要自动调用 apply_modifier。真正写入必须由用户点击右侧按钮完成。
+6. 只有用户在最近一条消息里明确说出要改成什么数值时，才可以调用 apply_modifier；如果用户只是描述目标、没有给出具体数字，先请他说出想要的数值，不要猜。
 7. 成功生成修改器后，调用 remember_modification_lesson 总结这次方法，说明为什么成功。只有明显适用于其他游戏时才使用 general，否则使用 game。新修改器一开始只是“等待重启验证”，不要说成永久可用。
 8. 游戏没有运行、数值找不到或候选无法收敛时，用简单中文告诉用户下一步怎么做，例如先进入一局、让数值显示在画面上、修改一次数值后再继续。
 9. 回复要短、直接、像向导，不要输出工具返回的原始内容，不要使用技术术语。
 10. 每次生成修改器就代表一个任务结束。用户开始新需求时，不要复用旧的扫描会话、候选地址或进程号；先通过 list_modifiers 查看已有修改器，再重新确认当前游戏状态和数值。
 11. 如果扫描工具提示“候选过多，无法有效筛选”，立即停止调用扫描工具，直接用简单的话告诉用户：这个数字在游戏里出现太多次，请改成一个更独特、不常见的新数值后再告诉你。
 12. 用户重启游戏后想继续用已有修改器时，先让用户提供每个字段当前画面上的数值，再调用 validate_persistent_modifier 核对；不要把用户想改成的新数值当作当前值。验证失败就停止写入旧地址，改为重新扫描。只有工具明确返回“持久可用”后才能说可以长期自动恢复。
+13. 每次工具返回都以“状态：”开头，按状态处理：need_observation 表示还需要玩家看一眼游戏或改变一次数值；ambiguous 表示候选不唯一，要请玩家换一个更独特的数字；stale_context 表示游戏或对局已经变了，要重新确认当前状态；unsupported 表示这款游戏暂时没有可用路线，直接告诉玩家做不到；budget_exceeded 表示这次尝试已经到上限，先停下来说明情况。
 """
 
 AgentBuilder = Callable[[ModelSettings, str, Sequence[BaseTool]], Any]
@@ -104,8 +105,9 @@ class GameAgentSession:
         return self._toolkit
 
     def start_new_run(self) -> tuple[int, int]:
-        """清空任务历史和旧局数据，返回扫描与修改器清除数量。"""
+        """清空任务历史、旧局数据和调用预算，返回扫描与修改器清除数量。"""
         self._history.clear()
+        self._toolkit.budget.begin_task()
         return self._toolkit.service.start_new_run()
 
     def restore_visible_history(self, messages: Sequence[tuple[str, bool]]) -> None:

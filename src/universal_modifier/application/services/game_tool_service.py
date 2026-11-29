@@ -4,6 +4,7 @@ from dataclasses import replace
 import math
 from typing import Mapping
 
+from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
 from universal_modifier.domain.models.locator import LocatorCandidate
 from universal_modifier.domain.models.memory_scan import (
@@ -21,6 +22,7 @@ from universal_modifier.domain.models.modifier import (
     ModifierValueType,
     PersistenceStatus,
 )
+from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.experience import ExperienceRepository
 from universal_modifier.domain.ports.locator import AddressLocatorProvider
@@ -93,7 +95,11 @@ class GameToolService:
         """要求游戏正在运行，返回状态，未运行时抛出异常。"""
         status = self.game_status()
         if not status.running or status.process_id is None:
-            raise ValueError(status.message or "游戏尚未运行，请先启动游戏并进入一局")
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                status.message or "游戏尚未运行",
+                "请让玩家先启动游戏并进入一局，等到要修改的数值显示在画面上再继续",
+            )
         return status
 
     def scan_value(
@@ -135,8 +141,10 @@ class GameToolService:
         """用新数值缩小候选范围，返回更新后的扫描会话。"""
         session = self._get_session(session_id)
         if len(session.candidates) > MAX_REFINEMENT_CANDIDATES:
-            raise ValueError(
-                "当前数值候选过多，无法有效筛选。请换一个更独特、不常见的新数值后重新扫描"
+            raise ToolError(
+                ToolStatus.AMBIGUOUS,
+                "当前数值候选过多，无法有效筛选",
+                "请让玩家把这个数值改成一个更独特、不常见的新数字，再重新扫描新值",
             )
         status = self.require_running_process()
         self._require_session_process(session, status)
@@ -175,11 +183,16 @@ class GameToolService:
         status = self.require_running_process()
         self._require_session_process(session, status)
         if not session.candidates:
-            raise ValueError("当前没有候选地址，请重新扫描或继续筛选")
+            raise ToolError(
+                ToolStatus.NEED_OBSERVATION,
+                "当前没有候选地址",
+                "请让玩家确认数值仍显示在画面上，重新扫描当前值并继续筛选",
+            )
         if len(session.candidates) > MAX_BINDING_ADDRESSES:
-            raise ValueError(
-                f"候选地址还有 {len(session.candidates)} 个，请先改变游戏内数值并继续筛选到 "
-                f"{MAX_BINDING_ADDRESSES} 个以内"
+            raise ToolError(
+                ToolStatus.AMBIGUOUS,
+                f"候选地址还有 {len(session.candidates)} 个，超过单字段上限 {MAX_BINDING_ADDRESSES}",
+                "请让玩家再改变一次这个数值，用新值继续筛选到上限以内",
             )
         key = field_key.strip()
         field_label = label.strip()
@@ -256,7 +269,12 @@ class GameToolService:
         if definition.workspace_id != self.workspace.id:
             raise ValueError("这个修改器不属于当前游戏")
         definition.validate_partial_values(values)
-        result = await self._engine.apply(self.workspace, definition, values)
+        result = await self._engine.apply(
+            self.workspace,
+            definition,
+            values,
+            WriteChannel.AI_TOOL,
+        )
         if result.success:
             try:
                 self._record_success(definition, intent, success_reason, result)
@@ -279,9 +297,17 @@ class GameToolService:
         if definition.workspace_id != self.workspace.id:
             raise ValueError("这个修改器不属于当前游戏")
         if definition.persistence_status is PersistenceStatus.TEMPORARY:
-            raise ValueError("这个修改器只记录了本次地址，不能跨重启验证")
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "这个修改器只记录了本次进程的地址，不能跨重启验证",
+                "请告诉玩家这个修改器只能在本局使用，重启后需要重新制作",
+            )
         if self._locators is None:
-            raise ValueError("当前没有可用的持久化定位能力")
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前运行环境没有可用的持久化定位能力",
+                "请告知玩家这次只能在本局使用，重启后需要重新制作",
+            )
         normalized_values = self._normalize_current_values(
             definition,
             current_values,
@@ -295,10 +321,18 @@ class GameToolService:
                 or status.executable_sha256.casefold()
                 != definition.executable_sha256.casefold()
             ):
-                raise ValueError("游戏已经更新，旧定位规则不能继续使用")
+                raise ToolError(
+                    ToolStatus.STALE_CONTEXT,
+                    "游戏文件已经更新，旧定位规则不能继续使用",
+                    "请按当前游戏版本重新制作一次修改器",
+                )
         process_key = status.process_key()
         if not process_key:
-            raise ValueError("无法确认当前游戏启动身份，请重新启动游戏后再试")
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                "无法确认当前游戏启动身份",
+                "请让玩家完全退出并重新启动游戏后再验证",
+            )
 
         definition = self._ensure_game_locators(definition, status)
         resolved_bindings = tuple(
@@ -323,8 +357,10 @@ class GameToolService:
                     None,
                 )
                 label = field.label if field is not None else binding.field_key
-                raise ValueError(
-                    f"当前画面中的{label}与定位结果不一致，请确认数值后重试，不会写入旧地址"
+                raise ToolError(
+                    ToolStatus.NEED_OBSERVATION,
+                    f"当前画面中的{label}与定位结果不一致",
+                    f"请让玩家确认画面上{label}的当前值后重新验证；不会写入旧地址",
                 )
 
         verified = list(definition.verified_processes)
@@ -466,7 +502,11 @@ class GameToolService:
         """读取属于当前游戏的扫描会话，返回会话或抛出异常。"""
         session = self._scan_sessions.get(session_id)
         if session is None or session.workspace_id != self.workspace.id:
-            raise ValueError("找不到这次扫描，请重新扫描")
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                "找不到这次扫描，扫描会话已经失效",
+                "请重新确认游戏画面当前值，并重新开始一次扫描",
+            )
         return session
 
     def _require_session_process(
@@ -476,7 +516,11 @@ class GameToolService:
     ) -> None:
         """确认扫描仍属于当前游戏启动实例，不属于时抛出异常。"""
         if status.process_id != session.process_id:
-            raise ValueError("游戏进程已经变化，请重新开始扫描")
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                "游戏进程已经变化，旧的扫描结果不再属于当前对局",
+                "请重新确认游戏画面当前值，并重新开始一次扫描",
+            )
         if (
             session.process_created_at is not None
             and (
@@ -484,7 +528,11 @@ class GameToolService:
                 or abs(status.process_created_at - session.process_created_at) > 0.01
             )
         ):
-            raise ValueError("游戏进程号已被其他进程复用，请重新开始扫描")
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                "游戏进程号已被其他进程复用，旧扫描结果作废",
+                "请重新确认游戏画面当前值，并重新开始一次扫描",
+            )
 
     def _build_locator_candidates(
         self,
@@ -581,9 +629,17 @@ class GameToolService:
     def _resolve_binding(self, process_id: int, binding: ModifierBinding) -> ModifierBinding:
         """解析一个字段的全部候选，返回替换为当前地址的绑定。"""
         if not binding.candidates:
-            raise ValueError("这个修改器没有可用于重启后恢复的定位规则")
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "这个修改器只记录了本次进程的地址，没有可用于重启后恢复的定位规则",
+                "请重新制作一次修改器，让程序保存定位规则",
+            )
         if self._locators is None:
-            raise ValueError("当前没有可用的持久化定位能力")
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前运行环境没有可用的持久化定位能力",
+                "请告知玩家这次只能在本局使用，重启后需要重新制作",
+            )
         addresses: list[int] = []
         last_error = ""
         for candidate in binding.candidates:
@@ -598,7 +654,11 @@ class GameToolService:
                 friendly_error = last_error or "定位规则不可用"
                 if "特征" in friendly_error or "AOB" in friendly_error.upper():
                     friendly_error = "游戏重启后旧定位已经失效，需要按当前值重新定位"
-                raise ValueError(f"这次没有找到原来的数据位置：{friendly_error}")
+                raise ToolError(
+                    ToolStatus.NEED_OBSERVATION,
+                    f"这次没有找到原来的数据位置：{friendly_error}",
+                    "请让玩家提供游戏画面上的当前值，按当前值重新扫描后再定位",
+                )
             addresses.append(resolved)
         return replace(binding, addresses=tuple(addresses))
 

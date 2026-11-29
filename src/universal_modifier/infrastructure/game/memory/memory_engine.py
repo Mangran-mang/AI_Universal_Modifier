@@ -1,8 +1,10 @@
 """校验游戏身份、重新解析地址并把数值写入游戏内存。"""
 
+import time
 from pathlib import Path
 from typing import Mapping
 
+from universal_modifier.domain.models.audit import WriteAuditEvent, WriteChannel
 from universal_modifier.domain.models.locator import LocatorCandidate
 from universal_modifier.domain.models.memory_scan import parse_memory_value
 from universal_modifier.domain.models.modifier import (
@@ -12,6 +14,7 @@ from universal_modifier.domain.models.modifier import (
     PersistenceStatus,
 )
 from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.domain.ports.audit import WriteAuditLog
 from universal_modifier.domain.ports.locator import AddressLocatorProvider
 from universal_modifier.domain.ports.memory_access import GameRuntimeProbe, GameRuntimeStatus, ProcessMemoryAccess
 from universal_modifier.domain.ports.modifier import ModificationResult
@@ -114,13 +117,85 @@ class MemoryModificationEngine:
         runtime: GameRuntimeProbe,
         memory: ProcessMemoryAccess,
         locators: AddressLocatorProvider | None = None,
+        audit: WriteAuditLog | None = None,
     ) -> None:
-        """注入进程、内存和可选持久化定位器，初始化后返回空。"""
+        """注入进程、内存、可选定位器和可选写入审计，初始化后返回空。"""
         self._runtime = runtime
         self._memory = memory
         self._locators = locators
+        self._audit = audit
 
     async def apply(
+        self,
+        workspace: GameWorkspace,
+        modifier: ModifierDefinition,
+        values: Mapping[str, ModifierScalar],
+        channel: WriteChannel = WriteChannel.LOCAL_UI,
+    ) -> ModificationResult:
+        """写入全部目标并读回，同时把这次写入记入审计日志。"""
+        started = time.perf_counter()
+        try:
+            result = await self._apply_checked(workspace, modifier, values)
+        except Exception as error:
+            self._record_audit(
+                workspace,
+                modifier,
+                values,
+                channel,
+                started,
+                False,
+                f"{type(error).__name__}: {error}",
+            )
+            raise
+        self._record_audit(
+            workspace,
+            modifier,
+            values,
+            channel,
+            started,
+            result.success,
+            result.message,
+        )
+        return result
+
+    def _record_audit(
+        self,
+        workspace: GameWorkspace,
+        modifier: ModifierDefinition,
+        values: Mapping[str, ModifierScalar],
+        channel: WriteChannel,
+        started: float,
+        success: bool,
+        detail: str,
+    ) -> None:
+        """把一次写入尝试写入审计日志，未配置审计时返回空。"""
+        if self._audit is None:
+            return
+        address_count = sum(
+            len(binding.addresses)
+            for binding in modifier.bindings
+            if binding.field_key in values
+        )
+        event = WriteAuditEvent(
+            workspace_id=workspace.id,
+            modifier_id=modifier.id,
+            channel=channel,
+            requested_fields=tuple(sorted(values)),
+            requested_values=", ".join(
+                f"{key}={value}" for key, value in sorted(values.items())
+            ),
+            address_count=address_count,
+            success=success,
+            detail=detail,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            process_id=modifier.process_id,
+        )
+        try:
+            self._audit.record(event)
+        except OSError:
+            return
+
+    async def _apply_checked(
         self,
         workspace: GameWorkspace,
         modifier: ModifierDefinition,

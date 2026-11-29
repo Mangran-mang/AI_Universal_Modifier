@@ -8,6 +8,8 @@ from langchain_core.tools import BaseTool
 from universal_modifier.application.services.diagnostic_service import DiagnosticService
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
 from universal_modifier.application.services.game_tool_service import GameToolService
+from universal_modifier.application.services.tool_budget import ToolBudget
+from universal_modifier.infrastructure.persistence.audit.jsonl_write_audit import JsonlWriteAuditLog
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.infrastructure.config.paths import data_directory
 from universal_modifier.infrastructure.persistence.modifiers.json_modifier_repository import JsonModifierRepository
@@ -26,12 +28,13 @@ from universal_modifier.infrastructure.game.locator.module_inspector import Wind
 
 @dataclass(frozen=True, slots=True)
 class GameToolkit:
-    """保存一个游戏会话的服务、诊断和 LangChain 工具列表。"""
+    """保存一个游戏会话的服务、诊断、工具列表和调用预算。"""
 
     service: GameToolService
     diagnostics: DiagnosticService
     packs: ExperiencePackService
     tools: list[BaseTool]
+    budget: ToolBudget
 
 
 def project_data_directory() -> Path:
@@ -61,7 +64,8 @@ def build_game_toolkit(
         workspace,
         ReadOnlyDiagnosticRunner(data_root / "日志" / "诊断审计.jsonl"),
     )
-    engine = MemoryModificationEngine(runtime, memory, locators)
+    audit = JsonlWriteAuditLog(data_root / "日志" / "写入审计.jsonl")
+    engine = MemoryModificationEngine(runtime, memory, locators, audit)
     service = GameToolService(
         workspace=workspace,
         runtime=runtime,
@@ -72,11 +76,13 @@ def build_game_toolkit(
         experiences=experiences,
         locators=locators,
     )
+    budget = ToolBudget()
     return GameToolkit(
         service=service,
         diagnostics=diagnostics,
         packs=packs,
-        tools=create_game_tools(service, diagnostics, packs),
+        tools=create_game_tools(service, diagnostics, packs, budget),
+        budget=budget,
     )
 
 

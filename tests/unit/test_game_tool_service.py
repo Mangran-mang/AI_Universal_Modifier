@@ -11,6 +11,7 @@ from universal_modifier.domain.models.memory_scan import (
     ScanCandidate,
     ScanSession,
 )
+from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.memory_access import GameRuntimeStatus
 from universal_modifier.infrastructure.persistence.in_memory.experiences import InMemoryExperienceRepository
@@ -234,9 +235,10 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.sessions.save(session)
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaises(ToolError) as context:
             self.service.refine_scan(session.id, "2")
-        self.assertIn("换一个更独特", str(context.exception))
+        self.assertIs(context.exception.status, ToolStatus.AMBIGUOUS)
+        self.assertIn("更独特", context.exception.next_step)
         output = format_scan_session(session)
         self.assertIn("候选过多", output)
         self.assertIn("更独特", output)

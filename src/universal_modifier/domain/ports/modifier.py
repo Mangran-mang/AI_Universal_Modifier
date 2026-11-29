@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Mapping, Protocol
 
+from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.modifier import ModifierDefinition, ModifierScalar
 from universal_modifier.domain.models.workspace import GameWorkspace
 
@@ -52,6 +53,7 @@ class ModificationEngine(Protocol):
         workspace: GameWorkspace,
         modifier: ModifierDefinition,
         values: Mapping[str, ModifierScalar],
+        channel: WriteChannel = WriteChannel.LOCAL_UI,
     ) -> ModificationResult:
         """应用已经校验的修改值，并返回修改结果。"""
         ...
