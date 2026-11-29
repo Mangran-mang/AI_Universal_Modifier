@@ -1,0 +1,226 @@
+"""用真实受控进程验收持久化修改器的完整读写链路。"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import psutil
+
+from 万能修改器.应用.服务.game_tool_service import GameToolService
+from 万能修改器.领域.模型.memory_scan import MemoryValueType
+from 万能修改器.领域.模型.modifier import PersistenceStatus
+from 万能修改器.领域.模型.workspace import GameWorkspace
+from 万能修改器.领域.端口.memory_access import GameRuntimeStatus
+from 万能修改器.基础设施.持久化.内存仓库.experiences import InMemoryExperienceRepository
+from 万能修改器.基础设施.持久化.内存仓库.scan_sessions import InMemoryScanSessionRepository
+from 万能修改器.基础设施.持久化.文本修改器.json_modifier_repository import (
+    JsonModifierRepository,
+)
+from 万能修改器.基础设施.游戏.内存.memory_engine import MemoryModificationEngine
+from 万能修改器.基础设施.游戏.内存.windows_memory import WindowsProcessMemory
+from 万能修改器.基础设施.游戏.定位.address_locator import WindowsAddressLocator
+from 万能修改器.基础设施.游戏.定位.module_inspector import WindowsModuleInspector
+
+CHILD_CODE = r"""
+import ctypes, os, time
+buffer = ctypes.create_string_buffer(64)
+for index in range(64):
+    if 32 <= index < 36:
+        continue
+    value = (index * 97 + 31) & 0xff
+    ctypes.memmove(ctypes.addressof(buffer) + index, bytes([value]), 1)
+target = ctypes.cast(ctypes.addressof(buffer) + 32, ctypes.POINTER(ctypes.c_int32))
+target[0] = 123456789
+print(os.getpid(), ctypes.addressof(buffer) + 32, flush=True)
+time.sleep(60)
+"""
+
+
+class ChildRuntime:
+    """给出受控子进程的完整启动身份。"""
+
+    def __init__(self) -> None:
+        """创建空身份，初始化后返回空。"""
+        self.process_id = 0
+        self.created_at = 0.0
+        self.executable = Path(sys.executable)
+        self.sha256 = "c" * 64
+
+    def adopt(self, process_id: int) -> None:
+        """读取受控子进程路径和创建时间，完成后返回空。"""
+        process = psutil.Process(process_id)
+        self.process_id = process_id
+        self.created_at = float(process.create_time())
+        self.executable = Path(process.exe())
+
+    def inspect(self, workspace: GameWorkspace) -> GameRuntimeStatus:
+        """返回受控子进程的运行状态。"""
+        return GameRuntimeStatus(
+            running=True,
+            process_id=self.process_id,
+            process_name=self.executable.name,
+            executable_path=self.executable,
+            message="游戏正在运行",
+            engine="测试",
+            process_created_at=self.created_at,
+            architecture="x64",
+            executable_sha256=self.sha256,
+        )
+
+
+@unittest.skipUnless(os.name == "nt", "仅验证 Windows 持久化读写")
+class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
+    """只对自己启动的受控进程执行完整持久化链路。"""
+
+    def setUp(self) -> None:
+        """创建临时工作区和服务，初始化后返回空。"""
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.workspace = GameWorkspace(
+            name="受控持久化游戏",
+            executable_path=Path(sys.executable),
+            directory=self.root,
+        )
+        self.memory = WindowsProcessMemory()
+        self.locators = WindowsAddressLocator(
+            self.memory,
+            WindowsModuleInspector(),
+            aob_scan_bytes=128 * 1024 * 1024,
+        )
+        self.runtime = ChildRuntime()
+        self.registry = JsonModifierRepository(self.root / "修改器", self.workspace)
+        self.experiences = InMemoryExperienceRepository()
+        self.service = self.make_service()
+        self.children: list[subprocess.Popen] = []
+
+    def tearDown(self) -> None:
+        """终止受控进程并删除临时数据，完成后返回空。"""
+        for process in self.children:
+            self.stop_child(process)
+        self.temporary.cleanup()
+
+    def make_service(self) -> GameToolService:
+        """使用真实内存和定位器装配服务，返回服务对象。"""
+        engine = MemoryModificationEngine(self.runtime, self.memory, self.locators)
+        return GameToolService(
+            workspace=self.workspace,
+            runtime=self.runtime,
+            memory=self.memory,
+            scan_sessions=InMemoryScanSessionRepository(),
+            modifiers=self.registry,
+            engine=engine,
+            experiences=self.experiences,
+            locators=self.locators,
+        )
+
+    def start_child(self) -> tuple[subprocess.Popen, int, int]:
+        """启动受控数值进程并让运行时采用其身份，返回进程和地址。"""
+        process = subprocess.Popen(
+            [sys.executable, "-c", CHILD_CODE],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.children.append(process)
+        line = process.stdout.readline().strip() if process.stdout else ""
+        if not line:
+            self.fail("测试子进程没有返回进程号和内存地址")
+        pid_text, address_text = line.split()
+        process_id = int(pid_text)
+        self.runtime.adopt(process_id)
+        return process, process_id, int(address_text)
+
+    def stop_child(self, process: subprocess.Popen) -> None:
+        """终止启动器及其实际子进程，完成后返回空。"""
+        try:
+            parent = psutil.Process(process.pid)
+            for child in parent.children(recursive=True):
+                try:
+                    child.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            parent.terminate()
+            parent.wait(timeout=5)
+        except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+
+    async def test_real_scan_restart_validate_and_apply(self) -> None:
+        """检查真实内存中候选跨两次重启后仍能定位并写入。"""
+        first_process, _first_pid, first_address = self.start_child()
+        session = self.service.scan_value("int32", "123456789")
+        self.assertIn(first_address, [item.address for item in session.candidates])
+
+        self.assertEqual(
+            self.memory.write(
+                self.runtime.process_id,
+                MemoryValueType.INT32,
+                [first_address],
+                987654321,
+            ),
+            1,
+        )
+        refined = self.service.refine_scan(session.id, "987654321")
+        self.assertEqual([item.address for item in refined.candidates], [first_address])
+        modifier = self.service.create_modifier(
+            refined.id,
+            "gold",
+            "金币",
+            modifier_name="受控金币修改器",
+        )
+        self.assertIs(modifier.persistence_status, PersistenceStatus.CANDIDATE)
+        self.stop_child(first_process)
+
+        _second_process, second_pid, second_address = self.start_child()
+        with self.assertRaises(ValueError):
+            await self.service.apply_modifier(modifier.id, {"gold": 555})
+        first_validation = await self.service.validate_persistent_modifier(
+            modifier.id,
+            {"gold": 123456789},
+        )
+        self.assertIs(
+            first_validation.modifier.persistence_status,
+            PersistenceStatus.VERIFYING,
+        )
+        self.assertEqual(first_validation.modifier.bindings[0].addresses, (second_address,))
+
+        self.stop_child(self.children[-1])
+        _third_process, third_pid, third_address = self.start_child()
+        second_validation = await self.service.validate_persistent_modifier(
+            modifier.id,
+            {"gold": 123456789},
+        )
+        self.assertIs(
+            second_validation.modifier.persistence_status,
+            PersistenceStatus.STABLE,
+        )
+        self.assertEqual(second_validation.modifier.validation_runs, 2)
+        self.assertEqual(second_validation.modifier.bindings[0].addresses, (third_address,))
+
+        applied = await self.service.apply_modifier(modifier.id, {"gold": 777777})
+        self.assertTrue(applied.success, applied.message)
+        values = self.memory.read(
+            third_pid,
+            MemoryValueType.INT32,
+            [third_address],
+        )
+        self.assertEqual(values[0].value, 777777)
+        self.assertNotEqual(second_pid, third_pid)
+
+
+if __name__ == "__main__":
+    unittest.main()

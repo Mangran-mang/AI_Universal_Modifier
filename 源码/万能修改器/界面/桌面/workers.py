@@ -1,0 +1,152 @@
+"""把异步 AI 和游戏写入操作放到后台线程。"""
+
+from PySide6.QtCore import QThread, Signal
+
+from 万能修改器.应用.服务.game_tool_service import GameToolService
+from 万能修改器.基础设施.配置.model_settings import ModelSettings
+from 万能修改器.基础设施.智能体框架.智能体.game_agent import AgentTurnResult, GameAgentSession
+from 万能修改器.领域.模型.modifier import ModifierScalar
+from 万能修改器.领域.端口.modifier import ModifierValidationResult
+from 万能修改器.界面.桌面.async_runtime import AsyncTaskRunner
+
+
+def friendly_agent_error(error: Exception) -> str:
+    """把模型调用异常转换为普通用户能理解的提示，返回中文文本。"""
+    message = str(error).strip()
+    lowered = message.casefold()
+    if "401" in lowered or "authentication" in lowered or "api key" in lowered:
+        return "API Key 似乎不正确，请在模型设置中重新填写。"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "AI 响应超时了，请检查网络后重试。"
+    if "connection" in lowered or "connect" in lowered:
+        return "无法连接模型服务，请检查接口地址和网络。"
+    if len(message) > 160:
+        message = message[:160] + "……"
+    return f"这次分析没有完成：{message or '未知错误'}"
+
+
+def friendly_apply_error(error: Exception) -> str:
+    """把游戏写入异常转换为普通用户提示，返回中文文本。"""
+    message = str(error).strip()
+    if "进程" in message or "游戏" in message:
+        return f"修改没有完成：{message}"
+    if len(message) > 160:
+        message = message[:160] + "……"
+    return f"修改没有完成：{message or '请确认游戏仍在运行'}"
+
+
+class AgentChatWorker(QThread):
+    """在后台执行一次 Agent 对话，避免阻塞界面。"""
+
+    token = Signal(str)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        session: GameAgentSession,
+        user_input: str,
+        settings: ModelSettings,
+        api_key: str,
+        async_runner: AsyncTaskRunner,
+        parent=None,
+    ) -> None:
+        """保存本轮对话参数和共享异步循环，初始化线程后返回空。"""
+        super().__init__(parent)
+        self._session = session
+        self._user_input = user_input
+        self._settings = settings
+        self._api_key = api_key
+        self._async_runner = async_runner
+
+    def run(self) -> None:
+        """在共享事件循环执行 Agent 调用并发送结果，结束后返回空。"""
+        try:
+            result: AgentTurnResult = self._async_runner.run(
+                self._session.send(
+                    self._user_input,
+                    self._settings,
+                    self._api_key,
+                    on_token=self.token.emit,
+                )
+            )
+        except Exception as error:
+            self.failed.emit(friendly_agent_error(error))
+            return
+        self.completed.emit(result)
+
+
+class ModifierApplyWorker(QThread):
+    """在后台把右侧输入值真正写入游戏进程。"""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        service: GameToolService,
+        modifier_id: str,
+        values: dict[str, ModifierScalar],
+        intent: str,
+        async_runner: AsyncTaskRunner,
+        parent=None,
+    ) -> None:
+        """保存修改器、输入值和共享异步循环，初始化线程后返回空。"""
+        super().__init__(parent)
+        self._service = service
+        self._modifier_id = modifier_id
+        self._values = values
+        self._intent = intent
+        self._async_runner = async_runner
+
+    def run(self) -> None:
+        """在共享事件循环执行内存写入并发送结果，结束后返回空。"""
+        try:
+            result = self._async_runner.run(
+                self._service.apply_modifier(
+                    self._modifier_id,
+                    self._values,
+                    intent=self._intent,
+                    success_reason="用户从右侧修改器输入数值，写入后读回验证",
+                )
+            )
+        except Exception as error:
+            self.failed.emit(friendly_apply_error(error))
+            return
+        self.completed.emit(result)
+
+
+class ModifierValidationWorker(QThread):
+    """在后台核对当前画面数值并更新持久化状态。"""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        service: GameToolService,
+        modifier_id: str,
+        current_values: dict[str, ModifierScalar],
+        async_runner: AsyncTaskRunner,
+        parent=None,
+    ) -> None:
+        """保存修改器、当前值和共享异步循环，初始化线程后返回空。"""
+        super().__init__(parent)
+        self._service = service
+        self._modifier_id = modifier_id
+        self._current_values = current_values
+        self._async_runner = async_runner
+
+    def run(self) -> None:
+        """在共享事件循环验证定位并发送结果，结束后返回空。"""
+        try:
+            result: ModifierValidationResult = self._async_runner.run(
+                self._service.validate_persistent_modifier(
+                    self._modifier_id,
+                    self._current_values,
+                )
+            )
+        except Exception as error:
+            self.failed.emit(friendly_apply_error(error))
+            return
+        self.completed.emit(result)

@@ -1,0 +1,662 @@
+"""供 AI 工具调用的游戏扫描、修改器生成和应用服务。"""
+
+from dataclasses import replace
+import math
+from typing import Mapping
+
+from 万能修改器.领域.模型.experience import ExperienceRecord, MethodKind, MethodScope
+from 万能修改器.领域.模型.locator import LocatorCandidate
+from 万能修改器.领域.模型.memory_scan import (
+    MAX_REFINEMENT_CANDIDATES,
+    MemoryValueType,
+    ScanCandidate,
+    ScanSession,
+    parse_memory_value,
+)
+from 万能修改器.领域.模型.modifier import (
+    ModifierBinding,
+    ModifierDefinition,
+    ModifierField,
+    ModifierScalar,
+    ModifierValueType,
+    PersistenceStatus,
+)
+from 万能修改器.领域.模型.workspace import GameWorkspace
+from 万能修改器.领域.端口.experience import ExperienceRepository
+from 万能修改器.领域.端口.locator import AddressLocatorProvider
+from 万能修改器.领域.端口.memory_access import (
+    GameRuntimeProbe,
+    GameRuntimeStatus,
+    ProcessMemoryAccess,
+    ScanSessionRepository,
+)
+from 万能修改器.领域.端口.modifier import (
+    ModificationEngine,
+    ModificationResult,
+    ModifierRepository,
+    ModifierValidationResult,
+)
+
+MAX_BINDING_ADDRESSES = 10
+MAX_SCAN_RESULTS = 200000
+DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
+
+
+def modifier_type_for(memory_type: MemoryValueType) -> ModifierValueType:
+    """把内存数值类型转换为界面输入类型，返回对应枚举。"""
+    if memory_type in (MemoryValueType.INT32, MemoryValueType.INT64):
+        return ModifierValueType.INTEGER
+    return ModifierValueType.FLOAT
+
+
+def preferred_memory_type(engine: str) -> MemoryValueType:
+    """根据游戏引擎选择首选数值类型，返回推荐内存类型。"""
+    normalized = engine.casefold()
+    if "löve" in normalized or "lua" in normalized:
+        return MemoryValueType.DOUBLE
+    if "unity" in normalized:
+        return MemoryValueType.FLOAT
+    if "godot" in normalized:
+        return MemoryValueType.INT64
+    return MemoryValueType.INT32
+
+
+class GameToolService:
+    """为当前游戏会话提供可被 AI 工具调用的核心修改流程。"""
+
+    def __init__(
+        self,
+        workspace: GameWorkspace,
+        runtime: GameRuntimeProbe,
+        memory: ProcessMemoryAccess,
+        scan_sessions: ScanSessionRepository,
+        modifiers: ModifierRepository,
+        engine: ModificationEngine,
+        experiences: ExperienceRepository,
+        locators: AddressLocatorProvider | None = None,
+    ) -> None:
+        """注入游戏、运行时、内存和经验库依赖，初始化后返回空。"""
+        self.workspace = workspace
+        self._runtime = runtime
+        self._memory = memory
+        self._scan_sessions = scan_sessions
+        self._modifiers = modifiers
+        self._engine = engine
+        self._experiences = experiences
+        self._locators = locators
+
+    def game_status(self) -> GameRuntimeStatus:
+        """检查当前游戏进程，并返回运行状态。"""
+        return self._runtime.inspect(self.workspace)
+
+    def require_running_process(self) -> GameRuntimeStatus:
+        """要求游戏正在运行，返回状态，未运行时抛出异常。"""
+        status = self.game_status()
+        if not status.running or status.process_id is None:
+            raise ValueError(status.message or "游戏尚未运行，请先启动游戏并进入一局")
+        return status
+
+    def scan_value(
+        self,
+        value_type: str,
+        raw_value: str,
+        max_results: int = DEFAULT_SCAN_RESULTS,
+    ) -> ScanSession:
+        """扫描当前游戏数值并保存候选，返回本次扫描会话。"""
+        status = self.require_running_process()
+        if value_type == "auto":
+            memory_type = preferred_memory_type(status.engine)
+        else:
+            try:
+                memory_type = MemoryValueType(value_type)
+            except ValueError:
+                raise ValueError(
+                    "数值类型只支持 auto、int32、int64、float、double"
+                ) from None
+        target_value = parse_memory_value(memory_type, raw_value)
+        candidates = self._memory.scan(
+            status.process_id or 0,
+            memory_type,
+            target_value,
+            max(1, min(max_results, MAX_SCAN_RESULTS)),
+        )
+        session = ScanSession(
+            workspace_id=self.workspace.id,
+            process_id=status.process_id or 0,
+            value_type=memory_type,
+            target_value=target_value,
+            candidates=tuple(candidates),
+            process_created_at=status.process_created_at,
+        )
+        self._scan_sessions.save(session)
+        return session
+
+    def refine_scan(self, session_id: str, raw_value: str) -> ScanSession:
+        """用新数值缩小候选范围，返回更新后的扫描会话。"""
+        session = self._get_session(session_id)
+        if len(session.candidates) > MAX_REFINEMENT_CANDIDATES:
+            raise ValueError(
+                "当前数值候选过多，无法有效筛选。请换一个更独特、不常见的新数值后重新扫描"
+            )
+        status = self.require_running_process()
+        self._require_session_process(session, status)
+        target_value = parse_memory_value(session.value_type, raw_value)
+        candidates = self._memory.refine(
+            session.process_id,
+            session.value_type,
+            target_value,
+            [candidate.address for candidate in session.candidates],
+        )
+        updated = replace(session, target_value=target_value, candidates=tuple(candidates))
+        self._scan_sessions.save(updated)
+        return updated
+
+    def read_scan(self, session_id: str) -> list[ScanCandidate]:
+        """读取扫描候选地址的当前值，并返回地址列表。"""
+        session = self._get_session(session_id)
+        status = self.require_running_process()
+        self._require_session_process(session, status)
+        return self._memory.read(
+            session.process_id,
+            session.value_type,
+            [candidate.address for candidate in session.candidates],
+        )
+
+    def create_modifier(
+        self,
+        session_id: str,
+        field_key: str,
+        label: str,
+        modifier_name: str = "",
+        description: str = "",
+    ) -> ModifierDefinition:
+        """从扫描会话生成并保存修改器，返回修改器定义。"""
+        session = self._get_session(session_id)
+        status = self.require_running_process()
+        self._require_session_process(session, status)
+        if not session.candidates:
+            raise ValueError("当前没有候选地址，请重新扫描或继续筛选")
+        if len(session.candidates) > MAX_BINDING_ADDRESSES:
+            raise ValueError(
+                f"候选地址还有 {len(session.candidates)} 个，请先改变游戏内数值并继续筛选到 "
+                f"{MAX_BINDING_ADDRESSES} 个以内"
+            )
+        key = field_key.strip()
+        field_label = label.strip()
+        if not key or not field_label:
+            raise ValueError("字段标识和显示名称不能为空")
+
+        field = ModifierField(
+            key=key,
+            label=field_label,
+            value_type=modifier_type_for(session.value_type),
+            description=description.strip(),
+        )
+        locator_candidates = self._build_locator_candidates(
+            status,
+            session.value_type,
+            tuple(candidate.address for candidate in session.candidates),
+            key,
+            field_label,
+        )
+        process_key = status.process_key()
+        has_complete_rules = bool(
+            process_key
+            and locator_candidates
+            and all(candidate.locators for candidate in locator_candidates)
+        )
+        binding = ModifierBinding(
+            field_key=key,
+            addresses=tuple(candidate.address for candidate in session.candidates),
+            memory_type=session.value_type,
+            candidates=locator_candidates,
+        )
+        definition = ModifierDefinition(
+            workspace_id=self.workspace.id,
+            name=modifier_name.strip() or f"{self.workspace.name}修改器",
+            fields=(field,),
+            bindings=(binding,),
+            process_id=session.process_id,
+            process_created_at=status.process_created_at,
+            executable_path=(
+                str(status.executable_path.resolve()) if status.executable_path else ""
+            ),
+            executable_sha256=status.executable_sha256,
+            persistence_status=(
+                PersistenceStatus.CANDIDATE
+                if has_complete_rules
+                else PersistenceStatus.TEMPORARY
+            ),
+            origin_process_key=process_key,
+        )
+        self._modifiers.save(definition)
+        return definition
+
+    def list_modifiers(self) -> list[ModifierDefinition]:
+        """读取当前游戏已有修改器，并返回修改器列表。"""
+        return self._modifiers.list_for_workspace(self.workspace.id)
+
+    def start_new_run(self) -> tuple[int, int]:
+        """清除上一局的临时数据并保留可验证规则，返回扫描和临时修改器数量。"""
+        cleared_scans = self._scan_sessions.clear_for_workspace(self.workspace.id)
+        cleared_modifiers = self._modifiers.reset_for_new_run(self.workspace.id)
+        return cleared_scans, cleared_modifiers
+
+    async def apply_modifier(
+        self,
+        modifier_id: str,
+        values: Mapping[str, ModifierScalar],
+        intent: str = "",
+        success_reason: str = "",
+    ) -> ModificationResult:
+        """应用用户数值并在成功后记录经验，返回实际修改结果。"""
+        definition = self._modifiers.get(modifier_id)
+        if definition is None:
+            raise ValueError("找不到这个修改器")
+        if definition.workspace_id != self.workspace.id:
+            raise ValueError("这个修改器不属于当前游戏")
+        definition.validate_partial_values(values)
+        result = await self._engine.apply(self.workspace, definition, values)
+        if result.success:
+            try:
+                self._record_success(definition, intent, success_reason, result)
+            except (OSError, RuntimeError) as error:
+                return replace(
+                    result,
+                    message=f"{result.message}，但成功经验记录失败：{error}",
+                )
+        return result
+
+    async def validate_persistent_modifier(
+        self,
+        modifier_id: str,
+        current_values: Mapping[str, ModifierScalar],
+    ) -> ModifierValidationResult:
+        """用当前画面数值核对定位结果并更新验证次数，返回验证结果。"""
+        definition = self._modifiers.get(modifier_id)
+        if definition is None:
+            raise ValueError("找不到这个修改器")
+        if definition.workspace_id != self.workspace.id:
+            raise ValueError("这个修改器不属于当前游戏")
+        if definition.persistence_status is PersistenceStatus.TEMPORARY:
+            raise ValueError("这个修改器只记录了本次地址，不能跨重启验证")
+        if self._locators is None:
+            raise ValueError("当前没有可用的持久化定位能力")
+        normalized_values = self._normalize_current_values(
+            definition,
+            current_values,
+        )
+        definition.validate_values(normalized_values)
+
+        status = self.require_running_process()
+        if definition.executable_sha256:
+            if (
+                not status.executable_sha256
+                or status.executable_sha256.casefold()
+                != definition.executable_sha256.casefold()
+            ):
+                raise ValueError("游戏已经更新，旧定位规则不能继续使用")
+        process_key = status.process_key()
+        if not process_key:
+            raise ValueError("无法确认当前游戏启动身份，请重新启动游戏后再试")
+
+        definition = self._ensure_game_locators(definition, status)
+        resolved_bindings = tuple(
+            self._resolve_binding(status.process_id or 0, binding)
+            for binding in definition.bindings
+        )
+        for binding in resolved_bindings:
+            read_back = self._memory.read(
+                status.process_id or 0,
+                binding.memory_type,
+                binding.addresses,
+            )
+            expected = normalized_values.get(binding.field_key)
+            if expected is None:
+                continue
+            if len(read_back) != len(binding.addresses) or any(
+                not self._values_equal(binding.memory_type, candidate.value, expected)
+                for candidate in read_back
+            ):
+                field = next(
+                    (item for item in definition.fields if item.key == binding.field_key),
+                    None,
+                )
+                label = field.label if field is not None else binding.field_key
+                raise ValueError(
+                    f"当前画面中的{label}与定位结果不一致，请确认数值后重试，不会写入旧地址"
+                )
+
+        verified = list(definition.verified_processes)
+        counted = process_key != definition.origin_process_key and process_key not in verified
+        if counted:
+            verified.append(process_key)
+        runs = len(verified)
+        if runs >= 2:
+            persistence_status = PersistenceStatus.STABLE
+        elif runs == 1:
+            persistence_status = PersistenceStatus.VERIFYING
+        else:
+            persistence_status = PersistenceStatus.CANDIDATE
+        updated = replace(
+            definition,
+            bindings=resolved_bindings,
+            process_id=status.process_id,
+            process_created_at=status.process_created_at,
+            executable_path=(
+                str(status.executable_path.resolve()) if status.executable_path else ""
+            ),
+            executable_sha256=status.executable_sha256 or definition.executable_sha256,
+            persistence_status=persistence_status,
+            verified_processes=tuple(verified),
+            last_error="",
+        )
+        self._modifiers.save(updated)
+        if runs >= 2:
+            message = "验证成功，这个修改器现在可以在游戏重启后自动恢复。"
+        elif runs == 1:
+            message = "已通过第 1 次重启验证。再重启游戏验证一次，就能长期自动恢复。"
+        elif counted is False and definition.origin_process_key:
+            message = "当前数值与定位结果一致；这次游戏启动不重复计入重启验证次数。"
+        else:
+            message = "当前数值与定位结果一致，但这次启动不满足独立重启验证条件。"
+        return ModifierValidationResult(
+            success=True,
+            message=message,
+            modifier=updated,
+        )
+
+    def remember_lesson(
+        self,
+        task: str,
+        scope: str,
+        method_kind: str,
+        steps: str,
+        why_success: str,
+        tags: str = "",
+    ) -> ExperienceRecord:
+        """保存 AI 总结的通用方法或游戏特例，返回经验记录。"""
+        normalized_task = task.strip()
+        normalized_reason = why_success.strip()
+        step_items = tuple(
+            line.strip()
+            for line in steps.splitlines()
+            if line.strip()
+        )
+        if not normalized_task or not normalized_reason or not step_items:
+            raise ValueError("任务、成功原因和步骤不能为空")
+        try:
+            method_scope = MethodScope(scope.strip().lower())
+        except ValueError:
+            raise ValueError("scope 只支持 general 或 game") from None
+        try:
+            kind = MethodKind(method_kind.strip().lower())
+        except ValueError:
+            raise ValueError("method_kind 不是支持的方法类型") from None
+        tag_items = tuple(
+            item.strip()
+            for item in tags.replace("，", ",").split(",")
+            if item.strip()
+        )
+        general = method_scope is MethodScope.GENERAL
+        record = ExperienceRecord(
+            game_key="*" if general else self._game_key(),
+            game_name="通用方法" if general else self.workspace.name,
+            task=normalized_task,
+            method_kind=kind,
+            scope=method_scope,
+            steps=step_items,
+            why_success=normalized_reason,
+            tags=tag_items,
+        )
+        self._experiences.save(record)
+        return record
+
+    def recall_lessons(
+        self,
+        query: str = "",
+        include_general: bool = True,
+        limit: int = 8,
+    ) -> list[ExperienceRecord]:
+        """检索当前游戏特例和通用方法，返回经验列表。"""
+        return self._experiences.search(
+            game_key=self._game_key(),
+            query=query,
+            include_general=include_general,
+            limit=limit,
+        )
+
+    def _game_key(self) -> str:
+        """生成按游戏目录区分的稳定经验键，返回字符串。"""
+        return str(self.workspace.directory.resolve()).casefold()
+
+    def _record_success(
+        self,
+        definition: ModifierDefinition,
+        intent: str,
+        success_reason: str,
+        result: ModificationResult,
+    ) -> None:
+        """把一次成功修改的步骤和原因写入经验库，完成后返回空。"""
+        address_count = sum(len(binding.addresses) for binding in definition.bindings)
+        memory_types = "、".join(
+            sorted({binding.memory_type.value for binding in definition.bindings})
+        )
+        record = ExperienceRecord(
+            game_key=self._game_key(),
+            game_name=self.workspace.name,
+            task=intent.strip() or definition.name,
+            method_kind=MethodKind.MEMORY_SCAN,
+            scope=MethodScope.GAME,
+            steps=(
+                f"定位并确认游戏进程 {definition.process_id} 正在运行",
+                f"扫描数值类型 {memory_types}，筛选到 {address_count} 个候选地址",
+                f"生成修改器“{definition.name}”并绑定这些地址",
+                "写入用户数值后逐个读回验证",
+            ),
+            why_success=success_reason.strip()
+            or "内存地址写入成功且读回验证全部一致",
+            tags=("内存扫描", memory_types),
+            evidence=result.message,
+            source="agent" if success_reason.strip() else "auto",
+        )
+        self._experiences.save(record)
+
+    def _get_session(self, session_id: str) -> ScanSession:
+        """读取属于当前游戏的扫描会话，返回会话或抛出异常。"""
+        session = self._scan_sessions.get(session_id)
+        if session is None or session.workspace_id != self.workspace.id:
+            raise ValueError("找不到这次扫描，请重新扫描")
+        return session
+
+    def _require_session_process(
+        self,
+        session: ScanSession,
+        status: GameRuntimeStatus,
+    ) -> None:
+        """确认扫描仍属于当前游戏启动实例，不属于时抛出异常。"""
+        if status.process_id != session.process_id:
+            raise ValueError("游戏进程已经变化，请重新开始扫描")
+        if (
+            session.process_created_at is not None
+            and (
+                status.process_created_at is None
+                or abs(status.process_created_at - session.process_created_at) > 0.01
+            )
+        ):
+            raise ValueError("游戏进程号已被其他进程复用，请重新开始扫描")
+
+    def _build_locator_candidates(
+        self,
+        status: GameRuntimeStatus,
+        memory_type: MemoryValueType,
+        addresses: tuple[int, ...],
+        field_key: str = "",
+        field_label: str = "",
+    ) -> tuple[LocatorCandidate, ...]:
+        """为每个扫描地址生成定位规则，生成失败时保留空规则。"""
+        if self._locators is None or status.process_id is None:
+            return ()
+        executable_name = (
+            status.executable_path.name if status.executable_path is not None else ""
+        )
+        game_builder = getattr(self._locators, "build_game_locator", None)
+        candidates: list[LocatorCandidate] = []
+        for address in addresses:
+            try:
+                locators = self._locators.build_locators(
+                    status.process_id,
+                    address,
+                    memory_type,
+                )
+            except (OSError, RuntimeError, ValueError):
+                locators = ()
+            if callable(game_builder) and executable_name:
+                try:
+                    game_locators = game_builder(
+                        status.process_id,
+                        address,
+                        memory_type,
+                        executable_name,
+                        field_key,
+                        field_label,
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    game_locators = ()
+                locators = tuple(game_locators) + tuple(locators)
+            candidates.append(LocatorCandidate(address=address, locators=locators))
+        return tuple(candidates)
+
+    def _ensure_game_locators(
+        self,
+        definition: ModifierDefinition,
+        status: GameRuntimeStatus,
+    ) -> ModifierDefinition:
+        """为旧修改器补上已支持游戏的语义定位器，返回更新后的定义。"""
+        if self._locators is None or status.process_id is None:
+            return definition
+        executable_name = (
+            status.executable_path.name if status.executable_path is not None else ""
+        )
+        game_builder = getattr(self._locators, "build_game_locator", None)
+        if not executable_name or not callable(game_builder):
+            return definition
+        field_map = {field.key: field for field in definition.fields}
+        changed = False
+        bindings: list[ModifierBinding] = []
+        for binding in definition.bindings:
+            if len(binding.candidates) != 1 or any(
+                locator.kind.value == "lua_table"
+                for locator in binding.candidates[0].locators
+            ):
+                bindings.append(binding)
+                continue
+            field = field_map.get(binding.field_key)
+            if field is None:
+                bindings.append(binding)
+                continue
+            try:
+                extra = game_builder(
+                    status.process_id,
+                    binding.candidates[0].address,
+                    binding.memory_type,
+                    executable_name,
+                    field.key,
+                    field.label,
+                    require_address_match=False,
+                )
+            except (OSError, RuntimeError, ValueError):
+                extra = ()
+            if not extra:
+                bindings.append(binding)
+                continue
+            candidate = replace(
+                binding.candidates[0],
+                locators=tuple(extra) + binding.candidates[0].locators,
+            )
+            bindings.append(replace(binding, candidates=(candidate,)))
+            changed = True
+        return replace(definition, bindings=tuple(bindings)) if changed else definition
+
+    def _resolve_binding(self, process_id: int, binding: ModifierBinding) -> ModifierBinding:
+        """解析一个字段的全部候选，返回替换为当前地址的绑定。"""
+        if not binding.candidates:
+            raise ValueError("这个修改器没有可用于重启后恢复的定位规则")
+        if self._locators is None:
+            raise ValueError("当前没有可用的持久化定位能力")
+        addresses: list[int] = []
+        last_error = ""
+        for candidate in binding.candidates:
+            resolved: int | None = None
+            for locator in candidate.locators:
+                try:
+                    resolved = self._locators.resolve(process_id, locator)
+                    break
+                except (OSError, RuntimeError, ValueError) as error:
+                    last_error = str(error)
+            if resolved is None:
+                friendly_error = last_error or "定位规则不可用"
+                if "特征" in friendly_error or "AOB" in friendly_error.upper():
+                    friendly_error = "游戏重启后旧定位已经失效，需要按当前值重新定位"
+                raise ValueError(f"这次没有找到原来的数据位置：{friendly_error}")
+            addresses.append(resolved)
+        return replace(binding, addresses=tuple(addresses))
+
+    def _normalize_current_values(
+        self,
+        definition: ModifierDefinition,
+        values: Mapping[str, ModifierScalar],
+    ) -> dict[str, ModifierScalar]:
+        """把字段名称别名和数字字符串规范为字段标识，返回新字典。"""
+        key_map = {field.key: field for field in definition.fields}
+        label_counts: dict[str, int] = {}
+        for field in definition.fields:
+            label_counts[field.label] = label_counts.get(field.label, 0) + 1
+        normalized: dict[str, ModifierScalar] = {}
+        for raw_key, raw_value in values.items():
+            key = str(raw_key).strip()
+            if key in key_map:
+                field = key_map[key]
+            elif label_counts.get(key) == 1:
+                field = next(item for item in definition.fields if item.label == key)
+            else:
+                raise ValueError(f"未知字段：{key}，请使用修改器显示的字段名称")
+            value = raw_value
+            if isinstance(value, str):
+                text = value.strip()
+                if field.value_type is ModifierValueType.INTEGER:
+                    try:
+                        value = int(text, 10)
+                    except ValueError:
+                        raise ValueError(f"{field.label}必须是整数") from None
+                elif field.value_type is ModifierValueType.FLOAT:
+                    try:
+                        value = float(text)
+                    except ValueError:
+                        raise ValueError(f"{field.label}必须是数字") from None
+                elif field.value_type is ModifierValueType.BOOLEAN:
+                    if text in {"是", "true", "1"}:
+                        value = True
+                    elif text in {"否", "false", "0"}:
+                        value = False
+                    else:
+                        raise ValueError(f"{field.label}只能填写“是”或“否”")
+            normalized[field.key] = value
+        return normalized
+
+    def _values_equal(
+        self,
+        memory_type: MemoryValueType,
+        left: int | float,
+        right: int | float,
+    ) -> bool:
+        """比较内存读回值和用户当前值，返回是否一致。"""
+        if memory_type in (MemoryValueType.FLOAT, MemoryValueType.DOUBLE):
+            tolerance = max(1e-6, abs(float(right)) * 1e-5)
+            return math.isclose(
+                float(left),
+                float(right),
+                rel_tol=1e-5,
+                abs_tol=tolerance,
+            )
+        return int(left) == int(right)

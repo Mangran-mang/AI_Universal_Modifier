@@ -1,0 +1,337 @@
+"""右侧生成修改器和动态输入控件面板。"""
+
+import math
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QStackedLayout,
+    QVBoxLayout,
+    QWidget,
+)
+
+from 万能修改器.领域.模型.modifier import (
+    ModifierDefinition,
+    ModifierField,
+    ModifierScalar,
+    ModifierValueType,
+    PersistenceStatus,
+)
+
+
+class ScalarInput(QLineEdit):
+    """允许用户手动输入整数或浮点数的空白文本框。"""
+
+    def __init__(self, field: ModifierField, parent: QWidget | None = None) -> None:
+        """保存字段规则并设置输入提示，初始化后返回空。"""
+        super().__init__(parent)
+        self._field = field
+        placeholder = "请输入整数" if field.value_type is ModifierValueType.INTEGER else "请输入数字"
+        self.setPlaceholderText(placeholder)
+        self.setClearButtonEnabled(True)
+
+    def value(self) -> int | float:
+        """读取并校验用户输入，返回转换后的整数或浮点数。"""
+        text = self.text().strip()
+        if not text:
+            raise ValueError(f"请输入{self._field.label}")
+        try:
+            if self._field.value_type is ModifierValueType.INTEGER:
+                value: int | float = int(text)
+            else:
+                value = float(text)
+        except ValueError:
+            raise ValueError(f"{self._field.label}需要输入有效数字") from None
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{self._field.label}不能是无穷大或非数字")
+        self._field.validate(value)
+        return value
+
+
+class ModifierPanel(QFrame):
+    """展示空状态、分析状态和生成后的修改器控件。"""
+
+    apply_requested = Signal(dict)
+    validation_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """构建修改器的三种显示状态，初始化后返回空。"""
+        super().__init__(parent)
+        self.setObjectName("Panel")
+        self.setMinimumWidth(280)
+        self.editors: dict[str, QWidget] = {}
+        self.field_buttons: dict[str, QPushButton] = {}
+        self.current_definition: ModifierDefinition | None = None
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(20, 22, 20, 20)
+        outer_layout.setSpacing(12)
+
+        eyebrow = QLabel("03  我的修改器")
+        eyebrow.setObjectName("PanelEyebrow")
+        title = QLabel("生成后在这里使用")
+        title.setObjectName("PanelTitle")
+        description = QLabel("AI 制作完成后，你只需修改数值并点击应用。")
+        description.setObjectName("Description")
+        description.setWordWrap(True)
+        outer_layout.addWidget(eyebrow)
+        outer_layout.addWidget(title)
+        outer_layout.addWidget(description)
+
+        self.stack = QStackedLayout()
+        outer_layout.addLayout(self.stack, 1)
+        self.empty_page = self._create_empty_page()
+        self.pending_page, self.pending_text = self._create_pending_page()
+        self.form_page = self._create_form_page()
+        self.stack.addWidget(self.empty_page)
+        self.stack.addWidget(self.pending_page)
+        self.stack.addWidget(self.form_page)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("Muted")
+        self.status_label.setWordWrap(True)
+        outer_layout.addWidget(self.status_label)
+
+    def _create_empty_page(self) -> QWidget:
+        """创建尚未生成修改器时的页面，并返回页面组件。"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addStretch(1)
+        title = QLabel("还没有修改器")
+        title.setObjectName("EmptyTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        description = QLabel("选择游戏并告诉 AI 修改目标，\n生成的修改器会出现在这里。")
+        description.setObjectName("Muted")
+        description.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        description.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addSpacing(8)
+        layout.addWidget(description)
+        layout.addStretch(1)
+        return page
+
+    def _create_pending_page(self) -> tuple[QWidget, QLabel]:
+        """创建等待分析页面，并返回页面及其说明标签。"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        card = QFrame()
+        card.setObjectName("PendingCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(16, 16, 16, 16)
+        title = QLabel("已记录修改目标")
+        title.setObjectName("SelectionName")
+        text = QLabel()
+        text.setObjectName("Muted")
+        text.setWordWrap(True)
+        card_layout.addWidget(title)
+        card_layout.addWidget(text)
+        layout.addWidget(card)
+        layout.addStretch(1)
+        return page, text
+
+    def _create_form_page(self) -> QWidget:
+        """创建动态修改器表单页面，并返回页面组件。"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.modifier_name = QLabel()
+        self.modifier_name.setObjectName("SectionTitle")
+        self.modifier_name.setWordWrap(True)
+        layout.addWidget(self.modifier_name)
+        self.persistence_badge = QLabel()
+        self.persistence_badge.setObjectName("GameTip")
+        self.persistence_badge.setWordWrap(True)
+        layout.addWidget(self.persistence_badge)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        self.form_layout = QFormLayout(container)
+        self.form_layout.setContentsMargins(0, 6, 4, 6)
+        self.form_layout.setSpacing(12)
+        scroll.setWidget(container)
+        layout.addWidget(scroll, 1)
+        self.runtime_tip = QLabel("肉鸽类游戏请先进入一局游戏，再点击应用修改。")
+        self.runtime_tip.setObjectName("GameTip")
+        self.runtime_tip.setWordWrap(True)
+        layout.addWidget(self.runtime_tip)
+        self.validate_button = QPushButton("重启后验证并恢复")
+        self.validate_button.setObjectName("SmallButton")
+        self.validate_button.clicked.connect(self.validation_requested.emit)
+        self.validate_button.hide()
+        layout.addWidget(self.validate_button)
+        self.apply_button = QPushButton("一键应用全部修改")
+        self.apply_button.setObjectName("PrimaryButton")
+        self.apply_button.clicked.connect(self.emit_values)
+        layout.addWidget(self.apply_button)
+        return page
+
+    def show_empty(self) -> None:
+        """清空旧表单并切换到空状态，更新完成后返回空。"""
+        self.clear_form()
+        self.status_label.clear()
+        self.persistence_badge.clear()
+        self.persistence_badge.hide()
+        self.validate_button.hide()
+        self.stack.setCurrentWidget(self.empty_page)
+
+    def show_pending(self, target: str) -> None:
+        """显示 AI 正在处理的目标，更新完成后返回空。"""
+        self.pending_text.setText(
+            f"“{target}”\n\nAI 正在分析游戏数据。找到稳定数值后，修改器会自动出现在这里。"
+        )
+        self.status_label.setText("正在后台分析，不会卡住界面。")
+        self.persistence_badge.hide()
+        self.validate_button.hide()
+        self.stack.setCurrentWidget(self.pending_page)
+
+    def show_waiting_result(self, message: str) -> None:
+        """显示本轮未生成修改器的说明，更新完成后返回空。"""
+        self.pending_text.setText(message)
+        self.status_label.setText("可以继续在左侧对话中补充当前数值。")
+        self.persistence_badge.hide()
+        self.validate_button.hide()
+        self.stack.setCurrentWidget(self.pending_page)
+
+    def _create_editor(self, field: ModifierField) -> QWidget:
+        """根据字段类型创建可编辑控件，并返回对应编辑器。"""
+        if field.value_type in (ModifierValueType.INTEGER, ModifierValueType.FLOAT):
+            return ScalarInput(field)
+        if field.value_type is ModifierValueType.BOOLEAN:
+            return QCheckBox("启用")
+        editor = QLineEdit()
+        editor.setPlaceholderText("请输入文本")
+        return editor
+
+    def clear_form(self) -> None:
+        """移除旧修改器的全部输入控件，清理完成后返回空。"""
+        while self.form_layout.count():
+            item = self.form_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.editors.clear()
+        self.field_buttons.clear()
+        self.current_definition = None
+
+    def _create_field_row(self, field: ModifierField, editor: QWidget) -> QWidget:
+        """创建带单项修改按钮的字段行，返回行组件。"""
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(editor, 1)
+        button = QPushButton("修改")
+        button.setObjectName("SmallButton")
+        button.setFixedSize(48, 26)
+        button.setProperty("fieldKey", field.key)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(self.emit_single_value)
+        layout.addWidget(button)
+        self.field_buttons[field.key] = button
+        return row
+
+    def show_definition(self, definition: ModifierDefinition) -> None:
+        """根据修改器定义动态生成表单，更新完成后返回空。"""
+        self.clear_form()
+        self.modifier_name.setText(definition.name)
+        text = definition.persistence_text()
+        if definition.last_error:
+            text = f"{text} · 上次检查未成功"
+        self.persistence_badge.setText(text)
+        self.persistence_badge.show()
+        persistent = definition.persistence_status in {
+            PersistenceStatus.CANDIDATE,
+            PersistenceStatus.VERIFYING,
+            PersistenceStatus.STABLE,
+        }
+        self.validate_button.setVisible(persistent)
+        self.validate_button.setText(
+            "重新检查当前数值"
+            if definition.persistence_status is PersistenceStatus.STABLE
+            else "重启后验证并恢复"
+        )
+        expired = definition.persistence_status is PersistenceStatus.EXPIRED
+        self.apply_button.setEnabled(not expired)
+        self.apply_button.setText(
+            "修改器已失效，请重新制作" if expired else "一键应用全部修改"
+        )
+        for field in definition.fields:
+            editor = self._create_editor(field)
+            if field.description:
+                editor.setToolTip(field.description)
+            self.editors[field.key] = editor
+            self.form_layout.addRow(field.label, self._create_field_row(field, editor))
+        self.current_definition = definition
+        self.status_label.setText(
+            "填写数值后点单项“修改”，或点底部“一键应用全部修改”。"
+        )
+        self.stack.setCurrentWidget(self.form_page)
+
+    def _read_editor_value(self, editor: QWidget) -> ModifierScalar:
+        """读取一个输入控件的值，返回对应修改值。"""
+        if isinstance(editor, ScalarInput):
+            return editor.value()
+        if isinstance(editor, QCheckBox):
+            return editor.isChecked()
+        if isinstance(editor, QLineEdit):
+            return editor.text()
+        raise ValueError("这个修改项暂时无法读取")
+
+    def collect_values(self) -> dict[str, ModifierScalar]:
+        """读取并校验全部用户输入，返回字段到修改值的字典。"""
+        return {
+            key: self._read_editor_value(editor)
+            for key, editor in self.editors.items()
+        }
+
+    def emit_single_value(self) -> None:
+        """只校验并发送当前字段的值，完成后返回空。"""
+        button = self.sender()
+        if not isinstance(button, QPushButton):
+            return
+        key = str(button.property("fieldKey") or "")
+        editor = self.editors.get(key)
+        if not editor:
+            return
+        try:
+            value = self._read_editor_value(editor)
+        except ValueError as error:
+            self.status_label.setText(str(error))
+            return
+        self.status_label.clear()
+        self.apply_requested.emit({key: value})
+
+    def emit_values(self) -> None:
+        """校验并发送用户填写的修改值，输入无效时提示并返回空。"""
+        if not self.apply_button.isEnabled():
+            return
+        try:
+            values = self.collect_values()
+        except ValueError as error:
+            self.status_label.setText(str(error))
+            return
+        self.status_label.clear()
+        self.apply_requested.emit(values)
+
+    def set_apply_busy(self, busy: bool, message: str = "") -> None:
+        """切换修改和验证按钮的等待状态，更新完成后返回空。"""
+        expired = (
+            self.current_definition is not None
+            and self.current_definition.persistence_status is PersistenceStatus.EXPIRED
+        )
+        self.apply_button.setEnabled(not busy and not expired)
+        self.apply_button.setText(
+            "修改器已失效，请重新制作"
+            if expired
+            else ("正在应用……" if busy else "一键应用全部修改")
+        )
+        self.validate_button.setEnabled(not busy and not expired)
+        for button in self.field_buttons.values():
+            button.setEnabled(not busy and not expired)
+        if message:
+            self.status_label.setText(message)
