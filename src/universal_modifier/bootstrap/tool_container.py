@@ -1,0 +1,88 @@
+"""为单个游戏会话组装工具、诊断、经验库和游戏修改服务。"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from langchain_core.tools import BaseTool
+
+from universal_modifier.application.services.diagnostic_service import DiagnosticService
+from universal_modifier.application.services.experience_pack_service import ExperiencePackService
+from universal_modifier.application.services.game_tool_service import GameToolService
+from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.infrastructure.config.paths import data_directory
+from universal_modifier.infrastructure.persistence.modifiers.json_modifier_repository import JsonModifierRepository
+from universal_modifier.infrastructure.persistence.in_memory.scan_sessions import InMemoryScanSessionRepository
+from universal_modifier.infrastructure.persistence.experiences.experience_pack_store import JsonExperiencePackStore
+from universal_modifier.infrastructure.persistence.experiences.experience_repository import JsonlExperienceRepository
+from universal_modifier.infrastructure.agent.tools.game_tools import create_game_tools
+from universal_modifier.infrastructure.game.diagnostics.readonly_commands import ReadOnlyDiagnosticRunner
+from universal_modifier.infrastructure.game.memory.memory_engine import MemoryModificationEngine
+from universal_modifier.infrastructure.game.memory.windows_memory import WindowsProcessMemory
+from universal_modifier.infrastructure.game.locator.address_locator import WindowsAddressLocator
+from universal_modifier.infrastructure.game.locator.game_identity_inspector import GameIdentityInspector
+from universal_modifier.infrastructure.game.locator.game_runtime import PsutilGameRuntime
+from universal_modifier.infrastructure.game.locator.module_inspector import WindowsModuleInspector
+
+
+@dataclass(frozen=True, slots=True)
+class GameToolkit:
+    """保存一个游戏会话的服务、诊断和 LangChain 工具列表。"""
+
+    service: GameToolService
+    diagnostics: DiagnosticService
+    packs: ExperiencePackService
+    tools: list[BaseTool]
+
+
+def project_data_directory() -> Path:
+    """定位项目本地数据目录，并返回绝对路径。"""
+    return data_directory()
+
+
+def build_game_toolkit(
+    workspace: GameWorkspace,
+    data_directory: Path | None = None,
+) -> GameToolkit:
+    """为指定游戏创建完整工具链，返回工具集。"""
+    data_root = data_directory or project_data_directory()
+    runtime = PsutilGameRuntime()
+    memory = WindowsProcessMemory()
+    scan_sessions = InMemoryScanSessionRepository()
+    modifiers = JsonModifierRepository(data_root / "修改器", workspace)
+    locators = WindowsAddressLocator(memory, WindowsModuleInspector())
+    experiences = JsonlExperienceRepository(data_root)
+    packs = ExperiencePackService(
+        workspace=workspace,
+        identity_provider=GameIdentityInspector(),
+        store=JsonExperiencePackStore(data_root / "经验包"),
+        local_experiences=experiences,
+    )
+    diagnostics = DiagnosticService(
+        workspace,
+        ReadOnlyDiagnosticRunner(data_root / "日志" / "诊断审计.jsonl"),
+    )
+    engine = MemoryModificationEngine(runtime, memory, locators)
+    service = GameToolService(
+        workspace=workspace,
+        runtime=runtime,
+        memory=memory,
+        scan_sessions=scan_sessions,
+        modifiers=modifiers,
+        engine=engine,
+        experiences=experiences,
+        locators=locators,
+    )
+    return GameToolkit(
+        service=service,
+        diagnostics=diagnostics,
+        packs=packs,
+        tools=create_game_tools(service, diagnostics, packs),
+    )
+
+
+def build_modifier_service(
+    workspace: GameWorkspace,
+    data_directory: Path | None = None,
+) -> GameToolService:
+    """为会话恢复单独装配修改器服务，返回可读取持久存档的服务。"""
+    return build_game_toolkit(workspace, data_directory).service
