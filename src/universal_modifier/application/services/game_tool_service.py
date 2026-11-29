@@ -218,6 +218,7 @@ class GameToolService:
             and locator_candidates
             and all(candidate.locators for candidate in locator_candidates)
         )
+        adapter_note = "" if has_complete_rules else self._adapter_note(status)
         binding = ModifierBinding(
             field_key=key,
             addresses=tuple(candidate.address for candidate in session.candidates),
@@ -241,9 +242,22 @@ class GameToolService:
                 else PersistenceStatus.TEMPORARY
             ),
             origin_process_key=process_key,
+            last_error=adapter_note,
         )
         self._modifiers.save(definition)
         return definition
+
+    def _adapter_note(self, status: GameRuntimeStatus) -> str:
+        """读取当前游戏适配器的可用性说明，没有适配器时返回空文本。"""
+        if self._locators is None or status.executable_path is None:
+            return ""
+        reader = getattr(self._locators, "game_adapter_note", None)
+        if not callable(reader):
+            return ""
+        try:
+            return reader(status.executable_path.name, status.executable_sha256 or "")
+        except (OSError, RuntimeError, ValueError):
+            return ""
 
     def list_modifiers(self) -> list[ModifierDefinition]:
         """读取当前游戏已有修改器，并返回修改器列表。"""
@@ -568,6 +582,7 @@ class GameToolService:
                         executable_name,
                         field_key,
                         field_label,
+                        status.executable_sha256 or "",
                     )
                 except (OSError, RuntimeError, ValueError):
                     game_locators = ()
@@ -611,6 +626,7 @@ class GameToolService:
                     executable_name,
                     field.key,
                     field.label,
+                    status.executable_sha256 or "",
                     require_address_match=False,
                 )
             except (OSError, RuntimeError, ValueError):

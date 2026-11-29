@@ -12,8 +12,10 @@ from universal_modifier.domain.models.locator import (
     PointerChainLocator,
     format_aob_pattern,
 )
+from universal_modifier.application.services.game_adapter_registry import (
+    GameAdapterRegistry,
+)
 from universal_modifier.domain.models.memory_scan import MemoryValueType
-from universal_modifier.infrastructure.game.locator.balatro_lua import BalatroLuaAdapter
 from universal_modifier.infrastructure.game.memory.windows_memory import (
     USER_SPACE_END,
     USER_SPACE_START,
@@ -34,12 +36,13 @@ class WindowsAddressLocator:
         memory: WindowsProcessMemory | None = None,
         modules: WindowsModuleInspector | None = None,
         aob_scan_bytes: int = 128 * 1024 * 1024,
+        adapters: GameAdapterRegistry | None = None,
     ) -> None:
-        """注入内存和模块检查器并设置特征搜索预算。"""
+        """注入内存、模块检查器、适配器注册表并设置特征搜索预算。"""
         self._memory = memory or WindowsProcessMemory()
         self._modules = modules or WindowsModuleInspector()
         self._aob_scan_bytes = max(1024 * 1024, aob_scan_bytes)
-        self._balatro = BalatroLuaAdapter(self._memory)
+        self._adapters = adapters or GameAdapterRegistry()
 
     def build_locators(
         self,
@@ -81,13 +84,12 @@ class WindowsAddressLocator:
         elif isinstance(locator, PointerChainLocator):
             target = self._resolve_pointer_chain(process_id, locator)
         elif isinstance(locator, LuaTableLocator):
-            if locator.adapter != "balatro_lua" or locator.path != (
-                "G",
-                "GAME",
-                "dollars",
-            ):
-                raise ValueError("不支持的 Lua 语义定位规则")
-            target = self._balatro.locate_money(process_id)
+            adapter = self._adapters.find_by_id(locator.adapter)
+            if adapter is None:
+                raise ValueError(
+                    f"当前没有注册定位适配器 {locator.adapter}，无法重新定位"
+                )
+            target = adapter.locate(process_id, locator.path)
         else:
             raise ValueError("不支持的定位器类型")
         if self._memory.read_bytes(process_id, target, 1) is None:
@@ -102,28 +104,47 @@ class WindowsAddressLocator:
         executable_name: str,
         field_key: str,
         field_label: str,
+        executable_sha256: str = "",
         require_address_match: bool = True,
     ) -> tuple[AddressLocator, ...]:
-        """为已支持的特定游戏字段生成语义定位器，未识别时返回空。"""
-        if executable_name.casefold() != "balatro.exe":
+        """按已注册适配器生成语义定位器，未识别或版本不符时返回空。"""
+        match = self._adapters.find(executable_name, executable_sha256)
+        if match is None or not match.usable:
             return ()
-        if memory_type is not MemoryValueType.DOUBLE:
+        descriptor = match.adapter.descriptor
+        capability = next(
+            (
+                item
+                for item in descriptor.fields
+                if item.matches(field_key, field_label)
+            ),
+            None,
+        )
+        if capability is None or capability.memory_type is not memory_type:
             return ()
-        field_names = {field_key.strip().casefold(), field_label.strip().casefold()}
-        if not field_names & {"money", "gold", "coins", "金币", "金钱"}:
+        if not capability.path:
             return ()
         try:
-            located = self._balatro.locate_money(process_id)
+            located = match.adapter.locate(process_id, capability.path)
         except (OSError, RuntimeError, ValueError):
             return ()
         if require_address_match and located != address:
             return ()
         return (
             LuaTableLocator(
-                adapter="balatro_lua",
-                path=("G", "GAME", "dollars"),
+                adapter=descriptor.adapter_id,
+                path=capability.path,
             ),
         )
+
+    def game_adapter_note(
+        self,
+        executable_name: str,
+        executable_sha256: str = "",
+    ) -> str:
+        """返回当前游戏适配器的可用性说明，没有匹配适配器时返回空文本。"""
+        match = self._adapters.find(executable_name, executable_sha256)
+        return match.reason if match is not None else ""
 
     def _build_aob_locator(
         self,

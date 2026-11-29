@@ -7,6 +7,9 @@ from langchain_core.tools import BaseTool
 
 from universal_modifier.application.services.diagnostic_service import DiagnosticService
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
+from universal_modifier.application.services.game_adapter_registry import (
+    GameAdapterRegistry,
+)
 from universal_modifier.application.services.game_tool_service import GameToolService
 from universal_modifier.application.services.tool_budget import ToolBudget
 from universal_modifier.infrastructure.persistence.audit.jsonl_write_audit import JsonlWriteAuditLog
@@ -21,6 +24,8 @@ from universal_modifier.infrastructure.game.diagnostics.readonly_commands import
 from universal_modifier.infrastructure.game.memory.memory_engine import MemoryModificationEngine
 from universal_modifier.infrastructure.game.memory.windows_memory import WindowsProcessMemory
 from universal_modifier.infrastructure.game.locator.address_locator import WindowsAddressLocator
+from universal_modifier.infrastructure.game.locator.balatro_adapter import BalatroGameAdapter
+from universal_modifier.infrastructure.game.locator.balatro_lua import BalatroLuaAdapter
 from universal_modifier.infrastructure.game.locator.game_identity_inspector import GameIdentityInspector
 from universal_modifier.infrastructure.game.locator.game_runtime import PsutilGameRuntime
 from universal_modifier.infrastructure.game.locator.module_inspector import WindowsModuleInspector
@@ -42,6 +47,13 @@ def project_data_directory() -> Path:
     return data_directory()
 
 
+def build_adapter_registry(memory: WindowsProcessMemory) -> GameAdapterRegistry:
+    """登记全部内置游戏适配器，返回注册表；新增适配器只改这一处。"""
+    return GameAdapterRegistry(
+        adapters=[BalatroGameAdapter(BalatroLuaAdapter(memory))]
+    )
+
+
 def build_game_toolkit(
     workspace: GameWorkspace,
     data_directory: Path | None = None,
@@ -52,7 +64,11 @@ def build_game_toolkit(
     memory = WindowsProcessMemory()
     scan_sessions = InMemoryScanSessionRepository()
     modifiers = JsonModifierRepository(data_root / "修改器", workspace)
-    locators = WindowsAddressLocator(memory, WindowsModuleInspector())
+    locators = WindowsAddressLocator(
+        memory,
+        WindowsModuleInspector(),
+        adapters=build_adapter_registry(memory),
+    )
     experiences = JsonlExperienceRepository(data_root)
     packs = ExperiencePackService(
         workspace=workspace,

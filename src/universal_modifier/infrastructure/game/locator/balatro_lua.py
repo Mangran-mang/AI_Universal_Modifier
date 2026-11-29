@@ -66,6 +66,10 @@ class BalatroLuaAdapter:
 
     def locate_money(self, process_id: int) -> int:
         """从 Lua 全局表重新走查金币地址，失败时抛出值错误。"""
+        return self.locate_fields(process_id)["dollars"]
+
+    def locate_fields(self, process_id: int) -> dict[str, int]:
+        """重新走查当前对局全部字段，返回字段标识到地址的映射。"""
         try:
             process = psutil.Process(process_id)
             created_at = float(process.create_time())
@@ -78,12 +82,12 @@ class BalatroLuaAdapter:
             cached = self._cache.get(process_id)
             if cached is not None and abs(cached.created_at - created_at) <= 0.01:
                 try:
-                    return self._walk_from(process_id, cached)
+                    return self._walk_fields(process_id, cached)
                 except ValueError:
                     self._cache.pop(process_id, None)
             cache = self._discover(process_id, created_at)
             self._cache[process_id] = cache
-            return self._walk_from(process_id, cache)
+            return self._walk_fields(process_id, cache)
 
     def _discover(self, process_id: int, created_at: float) -> _LuaCache:
         """扫描低地址可写区并建立字符串键索引，返回可用 Lua 根缓存。"""
@@ -219,6 +223,10 @@ class BalatroLuaAdapter:
 
     def _walk_from(self, process_id: int, cache: _LuaCache) -> int:
         """从 G 表沿 GAME、current_round 和 dollars 走查，返回金币地址。"""
+        return self._walk_fields(process_id, cache)["dollars"]
+
+    def _walk_fields(self, process_id: int, cache: _LuaCache) -> dict[str, int]:
+        """走查对局表并返回各字段地址，数据未就绪时抛出值错误。"""
         game_table = self._find_table_value(process_id, cache, cache.root, "GAME")
         if game_table is None:
             raise ValueError("当前没有进行中的小丑牌对局")
@@ -246,7 +254,11 @@ class BalatroLuaAdapter:
         )
         if money is None or hands is None or discards is None:
             raise ValueError("小丑牌对局数据尚未稳定，请回到牌桌后再试")
-        return money
+        return {
+            "dollars": money,
+            "hands_left": hands,
+            "discards_left": discards,
+        }
 
     def _find_table_value(
         self,
