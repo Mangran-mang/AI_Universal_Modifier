@@ -1,8 +1,22 @@
 [project]
 name = "ai-universal-modifier"
-version = "0.1.0"
-description = "面向游戏玩家的可视化 AI 修改器制作工具"
+version = "0.2.0"
+description = "面向 Windows 单机游戏的本地 AI 修改器制作工具"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = ["game", "modifier", "trainer", "singleplayer", "ai", "windows"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Games/Entertainment",
+]
 dependencies = [
     "PySide6-Essentials>=6.8",
     "psutil>=6.0",
@@ -12,4 +26,5 @@ dependencies = [
 ]
 
 [tool.uv]
+# 目前以脚本方式启动（launcher.py），暂不构建为可安装包。
 package = false
