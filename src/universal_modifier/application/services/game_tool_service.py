@@ -4,8 +4,12 @@ from dataclasses import replace
 import math
 from typing import Mapping
 
+from universal_modifier.application.services.file_modifier_service import (
+    FileModifierService,
+)
 from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
+from universal_modifier.domain.models.file_target import FileFieldBinding, FileFormat
 from universal_modifier.domain.models.locator import LocatorCandidate
 from universal_modifier.domain.models.memory_scan import (
     MAX_REFINEMENT_CANDIDATES,
@@ -25,6 +29,7 @@ from universal_modifier.domain.models.modifier import (
 from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.experience import ExperienceRepository
+from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
 from universal_modifier.domain.ports.locator import AddressLocatorProvider
 from universal_modifier.domain.ports.memory_access import (
     GameRuntimeProbe,
@@ -42,6 +47,12 @@ from universal_modifier.domain.ports.modifier import (
 MAX_BINDING_ADDRESSES = 10
 MAX_SCAN_RESULTS = 200000
 DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
+CONFIG_SUFFIXES = frozenset({".json", ".ini", ".cfg", ".conf", ".properties", ".xml"})
+MAX_CONFIG_SCAN_ENTRIES = 4000
+MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024
+SKIPPED_DIRECTORIES = frozenset(
+    {".git", "__pycache__", "node_modules", ".venv", "cache", "temp"}
+)
 
 
 def modifier_type_for(memory_type: MemoryValueType) -> ModifierValueType:
@@ -76,8 +87,9 @@ class GameToolService:
         engine: ModificationEngine,
         experiences: ExperienceRepository,
         locators: AddressLocatorProvider | None = None,
+        files: FileModifierService | None = None,
     ) -> None:
-        """注入游戏、运行时、内存和经验库依赖，初始化后返回空。"""
+        """注入游戏、运行时、内存、经验库和可选文件后端，初始化后返回空。"""
         self.workspace = workspace
         self._runtime = runtime
         self._memory = memory
@@ -86,6 +98,7 @@ class GameToolService:
         self._engine = engine
         self._experiences = experiences
         self._locators = locators
+        self._files = files
 
     def game_status(self) -> GameRuntimeStatus:
         """检查当前游戏进程，并返回运行状态。"""
@@ -268,6 +281,195 @@ class GameToolService:
         cleared_scans = self._scan_sessions.clear_for_workspace(self.workspace.id)
         cleared_modifiers = self._modifiers.reset_for_new_run(self.workspace.id)
         return cleared_scans, cleared_modifiers
+
+    def list_config_files(self, limit: int = 30) -> tuple[tuple[str, int], ...]:
+        """列出游戏目录下可编辑的文本文件，返回相对路径和字节数。"""
+        if self._files is None:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前没有可用的存档或配置文件后端",
+                "请改用内存扫描路线，或先确认游戏目录下确实存在可编辑的存档",
+            )
+        root = self.workspace.directory.resolve()
+        results: list[tuple[str, int]] = []
+        scanned = 0
+        stack = [root]
+        while stack and scanned < MAX_CONFIG_SCAN_ENTRIES:
+            current = stack.pop()
+            try:
+                entries = list(current.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                scanned += 1
+                if scanned >= MAX_CONFIG_SCAN_ENTRIES:
+                    break
+                try:
+                    if entry.is_dir():
+                        if entry.name.casefold() not in SKIPPED_DIRECTORIES:
+                            stack.append(entry)
+                        continue
+                    if entry.suffix.casefold() not in CONFIG_SUFFIXES:
+                        continue
+                    size = entry.stat().st_size
+                except OSError:
+                    continue
+                if size == 0 or size > MAX_CONFIG_FILE_BYTES:
+                    continue
+                results.append((str(entry.relative_to(root)).replace("\\", "/"), size))
+            if len(results) >= limit:
+                break
+        results.sort(key=lambda item: item[1])
+        return tuple(results[:limit])
+
+    def read_file_field(
+        self,
+        relative_path: str,
+        file_format: str,
+        selector: str,
+        value_type: str = "integer",
+    ) -> ModifierScalar:
+        """读取存档或配置文件里的字段当前值，返回数值。"""
+        binding = self._file_binding(relative_path, file_format, selector, value_type)
+        return self._require_files().read_current(binding)
+
+    def preview_file_change(
+        self,
+        relative_path: str,
+        file_format: str,
+        selector: str,
+        new_value: str,
+        expected_current: str = "",
+        value_type: str = "integer",
+    ) -> FileChangePreview:
+        """生成文件修改预览，不写入磁盘，返回预览内容。"""
+        binding = self._file_binding(relative_path, file_format, selector, value_type)
+        expected = (
+            self._parse_scalar(expected_current, binding.value_type)
+            if expected_current.strip()
+            else None
+        )
+        return self._require_files().preview(
+            binding,
+            self._parse_scalar(new_value, binding.value_type),
+            expected,
+        )
+
+    def apply_file_change(
+        self,
+        relative_path: str,
+        file_format: str,
+        selector: str,
+        new_value: str,
+        expected_current: str,
+        value_type: str = "integer",
+    ) -> FileChangeResult:
+        """核对当前值后备份并写入文件，返回修改结果。"""
+        binding = self._file_binding(relative_path, file_format, selector, value_type)
+        if not expected_current.strip():
+            raise ToolError(
+                ToolStatus.NEED_OBSERVATION,
+                "缺少文件中的当前值，无法确认这确实是同一个字段",
+                "请让玩家说出这个数值现在的值，再提交修改",
+            )
+        return self._require_files().apply(
+            binding,
+            self._parse_scalar(new_value, binding.value_type),
+            self._parse_scalar(expected_current, binding.value_type),
+            WriteChannel.AI_TOOL,
+        )
+
+    def _require_files(self) -> FileModifierService:
+        """要求文件后端可用，返回服务，未配置时抛出异常。"""
+        if self._files is None:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前没有可用的存档或配置文件后端",
+                "请改用内存扫描路线",
+            )
+        return self._files
+
+    def _file_binding(
+        self,
+        relative_path: str,
+        file_format: str,
+        selector: str,
+        value_type: str,
+    ) -> FileFieldBinding:
+        """把工具参数转换为文件字段绑定，参数非法时抛出异常。"""
+        try:
+            parsed_format = FileFormat(file_format.strip().casefold())
+        except ValueError:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "文件格式只支持 json 或 ini",
+                "请按实际文件格式传参",
+            ) from None
+        try:
+            parsed_type = ModifierValueType(value_type.strip().casefold())
+        except ValueError:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "字段类型只支持 integer、float、boolean、string",
+                "请按文件里实际的数值类型传参",
+            ) from None
+        parts = tuple(
+            part.strip()
+            for part in selector.replace("|", ".").split(".")
+            if part.strip()
+        )
+        if not parts:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "字段路径不能为空",
+                "JSON 用 player.money 这种形式，INI 用 Main.Speed 这种形式",
+            )
+        binding = FileFieldBinding(
+            format=parsed_format,
+            relative_path=relative_path,
+            selector=parts,
+            value_type=parsed_type,
+        )
+        binding.validate()
+        return binding
+
+    def _parse_scalar(
+        self,
+        raw: str,
+        value_type: ModifierValueType,
+    ) -> ModifierScalar:
+        """把玩家输入的文本转换为字段类型，非法时抛出异常。"""
+        text = str(raw).strip()
+        if value_type is ModifierValueType.INTEGER:
+            try:
+                return int(text, 10)
+            except ValueError:
+                raise ToolError(
+                    ToolStatus.INVALID_INPUT,
+                    f"{text!r} 不是整数",
+                    "请让玩家确认这是一个整数后再试",
+                ) from None
+        if value_type is ModifierValueType.FLOAT:
+            try:
+                return float(text)
+            except ValueError:
+                raise ToolError(
+                    ToolStatus.INVALID_INPUT,
+                    f"{text!r} 不是数字",
+                    "请让玩家确认这是一个数字后再试",
+                ) from None
+        if value_type is ModifierValueType.BOOLEAN:
+            lowered = text.casefold()
+            if lowered in {"true", "1", "yes", "on", "是"}:
+                return True
+            if lowered in {"false", "0", "no", "off", "否"}:
+                return False
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                f"{text!r} 不是布尔值",
+                "请让玩家用 是 或 否 回答",
+            )
+        return text
 
     async def apply_modifier(
         self,

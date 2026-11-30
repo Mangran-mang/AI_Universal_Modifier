@@ -7,6 +7,9 @@ from langchain_core.tools import BaseTool
 
 from universal_modifier.application.services.diagnostic_service import DiagnosticService
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
+from universal_modifier.application.services.file_modifier_service import (
+    FileModifierService,
+)
 from universal_modifier.application.services.game_adapter_registry import (
     GameAdapterRegistry,
 )
@@ -82,6 +85,7 @@ def build_game_toolkit(
     )
     audit = JsonlWriteAuditLog(data_root / "日志" / "写入审计.jsonl")
     engine = MemoryModificationEngine(runtime, memory, locators, audit)
+    files = FileModifierService(workspace, data_root / "备份", audit)
     service = GameToolService(
         workspace=workspace,
         runtime=runtime,
@@ -91,6 +95,7 @@ def build_game_toolkit(
         engine=engine,
         experiences=experiences,
         locators=locators,
+        files=files,
     )
     budget = ToolBudget()
     return GameToolkit(

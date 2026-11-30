@@ -32,6 +32,7 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 11. 如果扫描工具提示“候选过多，无法有效筛选”，立即停止调用扫描工具，直接用简单的话告诉用户：这个数字在游戏里出现太多次，请改成一个更独特、不常见的新数值后再告诉你。
 12. 用户重启游戏后想继续用已有修改器时，先让用户提供每个字段当前画面上的数值，再调用 validate_persistent_modifier 核对；不要把用户想改成的新数值当作当前值。验证失败就停止写入旧地址，改为重新扫描。只有工具明确返回“持久可用”后才能说可以长期自动恢复。
 13. 每次工具返回都以“状态：”开头，按状态处理：need_observation 表示还需要玩家看一眼游戏或改变一次数值；ambiguous 表示候选不唯一，要请玩家换一个更独特的数字；stale_context 表示游戏或对局已经变了，要重新确认当前状态；unsupported 表示这款游戏暂时没有可用路线，直接告诉玩家做不到；budget_exceeded 表示这次尝试已经到上限，先停下来说明情况。
+14. 内存扫描反复定位不到时，先判断这个数值是否其实存在存档或配置文件里。这时调用 list_config_files 让玩家确认哪个文件是他的存档，再用 read_file_field 读出当前值核对。文件路线必须先 preview_file_change 给玩家看差异，再用 apply_file_change 提交，并且 expected_current 必须填玩家确认过的当前值，不能自己编。写入成功后必须提醒玩家回游戏重新加载存档或重启游戏。
 """
 
 AgentBuilder = Callable[[ModelSettings, str, Sequence[BaseTool]], Any]

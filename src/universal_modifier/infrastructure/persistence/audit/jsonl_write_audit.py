@@ -27,6 +27,7 @@ class JsonlWriteAuditLog:
             "工作区": event.workspace_id,
             "修改器": event.modifier_id,
             "发起方": event.channel.value,
+            "目标": event.target_description,
             "进程号": event.process_id,
             "字段": list(event.requested_fields),
             "目标值": event.requested_values[:MAX_DETAIL_LENGTH],

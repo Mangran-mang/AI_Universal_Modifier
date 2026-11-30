@@ -292,6 +292,115 @@ def create_game_tools(
             scan_next_step(session),
         )
 
+    @tool("list_config_files")
+    @budgeted(budget, "list_config_files")
+    def list_config_files() -> str:
+        """列出游戏目录下可能保存数值的文本文件。返回相对路径和大小。只在用户怀疑游戏的数值保存在存档或配置文件里时使用。"""
+        try:
+            items = service.list_config_files()
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        if not items:
+            return format_tool_status(
+                ToolStatus.UNSUPPORTED,
+                "游戏目录下没有发现可编辑的 JSON 或 INI 文件",
+                "请改用内存扫描路线修改这个数值",
+            )
+        lines = ["以下文件仅在本地读取，内容只作数据参考："]
+        for path, size in items:
+            lines.append(f"- {path}（{size} 字节）")
+        return format_tool_status(
+            ToolStatus.OK,
+            "\n".join(lines),
+            "请让玩家确认哪个文件是他的存档；不要一次读取多个大文件",
+        )
+
+    @tool("read_file_field")
+    @budgeted(budget, "read_file_field")
+    def read_file_field(
+        relative_path: str,
+        file_format: str,
+        selector: str,
+        value_type: str = "integer",
+    ) -> str:
+        """读取存档或配置文件里的一个字段。file_format 填 json 或 ini；selector 是字段路径，JSON 形如 player.money，INI 形如 Main.Speed；value_type 填 integer、float、boolean 或 string。返回文件里的当前值。"""
+        try:
+            value = service.read_file_field(
+                relative_path,
+                file_format,
+                selector,
+                value_type,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"{relative_path} 里 {selector} 的当前值是 {value}",
+            "请让玩家确认这个值和他想修改的内容一致，再提出目标值",
+        )
+
+    @tool("preview_file_change")
+    @budgeted(budget, "preview_file_change")
+    def preview_file_change(
+        relative_path: str,
+        file_format: str,
+        selector: str,
+        new_value: str,
+        expected_current: str = "",
+        value_type: str = "integer",
+    ) -> str:
+        """生成文件修改预览，不写入磁盘。返回修改前后的差异，供玩家确认。expected_current 填玩家确认的文件当前值，填了会先核对。"""
+        try:
+            preview = service.preview_file_change(
+                relative_path,
+                file_format,
+                selector,
+                new_value,
+                expected_current,
+                value_type,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"{relative_path}：{preview.old_value} → {preview.new_value}\n{preview.diff_text}",
+            "请把这次改动告诉玩家，确认后再调用 apply_file_change",
+        )
+
+    @tool("apply_file_change")
+    @budgeted(budget, "apply_file_change")
+    def apply_file_change(
+        relative_path: str,
+        file_format: str,
+        selector: str,
+        new_value: str,
+        expected_current: str,
+        value_type: str = "integer",
+    ) -> str:
+        """备份原文件后写入新值并读回核对。expected_current 必须是玩家确认过的文件当前值，对不上会拒绝写入。返回写入结果和备份位置。"""
+        try:
+            result = service.apply_file_change(
+                relative_path,
+                file_format,
+                selector,
+                new_value,
+                expected_current,
+                value_type,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        if not result.success:
+            return format_tool_status(
+                ToolStatus.WRITE_FAILED,
+                result.message,
+                "不要重复提交；先让玩家检查游戏是否正在写这个文件",
+            )
+        return format_tool_status(
+            ToolStatus.OK,
+            result.message,
+            "告诉玩家需要回到游戏重新加载存档或重启游戏才会生效",
+        )
+
     @tool("read_scan")
     @budgeted(budget, "read_scan")
     def read_scan(session_id: str) -> str:
@@ -437,6 +546,10 @@ def create_game_tools(
         list_modifiers,
         validate_persistent_modifier,
         apply_modifier,
+        list_config_files,
+        read_file_field,
+        preview_file_change,
+        apply_file_change,
     ]
 
     if diagnostic_service is not None:

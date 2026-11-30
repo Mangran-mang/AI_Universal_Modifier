@@ -28,4 +28,5 @@ class WriteAuditEvent:
     detail: str
     duration_ms: int
     process_id: int | None = None
+    target_description: str = "内存"
     recorded_at: datetime = field(default_factory=utc_now)
