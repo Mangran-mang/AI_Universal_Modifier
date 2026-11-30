@@ -22,6 +22,7 @@ from universal_modifier.infrastructure.persistence.modifiers.json_modifier_repos
 from universal_modifier.infrastructure.persistence.in_memory.scan_sessions import InMemoryScanSessionRepository
 from universal_modifier.infrastructure.persistence.experiences.experience_pack_store import JsonExperiencePackStore
 from universal_modifier.infrastructure.persistence.experiences.experience_repository import JsonlExperienceRepository
+from universal_modifier.infrastructure.persistence.experiences.failure_memory import JsonlFailureMemoryRepository
 from universal_modifier.infrastructure.agent.tools.game_tools import create_game_tools
 from universal_modifier.infrastructure.game.diagnostics.game_support import DirectoryGameSupportInspector
 from universal_modifier.infrastructure.game.diagnostics.save_locator import UserDataSaveLocator
@@ -101,6 +102,7 @@ def build_game_toolkit(
         support=DirectoryGameSupportInspector(),
         saves=UserDataSaveLocator(),
         identity=GameIdentityInspector(),
+        failures=JsonlFailureMemoryRepository(data_root),
     )
     budget = ToolBudget()
     return GameToolkit(

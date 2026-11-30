@@ -14,6 +14,7 @@ from universal_modifier.application.services.game_tool_service import GameToolSe
 from universal_modifier.application.services.tool_budget import ToolBudget
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodScope
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
+from universal_modifier.domain.models.failure_memory import FailureRecord
 from universal_modifier.domain.models.game_profile import ModificationRoute
 from universal_modifier.domain.models.game_support import SupportVerdict
 from universal_modifier.domain.models.memory_scan import MAX_REFINEMENT_CANDIDATES, ScanSession
@@ -187,6 +188,19 @@ def _experience_source(source: str) -> str:
     return "AI 总结"
 
 
+def format_failures(records: list[FailureRecord]) -> str:
+    """格式化失败记录，返回提醒模型不要重复尝试的文本。"""
+    blocks = ["【失败记录：这些做法在这款或同类游戏上已经失败过，不要重复】"]
+    for record in records:
+        attempts = "；".join(record.attempted) or "未记录"
+        blocks.append(
+            f"- {record.game_name}（{record.engine or '未知引擎'}）：{record.cause_label}\n"
+            f"  说明：{record.summary}\n"
+            f"  已试：{attempts}"
+        )
+    return "\n".join(blocks)
+
+
 def format_pack_summary(pack: ExperiencePackSummary) -> str:
     """格式化经验包摘要，返回可读状态文本。"""
     status = "已启用" if pack.enabled else "未启用"
@@ -332,9 +346,27 @@ def create_game_tools(
             records = service.recall_lessons(query, include_general, limit)
             if pack_service is not None:
                 records.extend(pack_service.enabled_lessons(query, limit))
+            failures = service.recall_failures()
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
-        return format_experiences(records)
+        output = format_experiences(records)
+        if failures:
+            output = f"{output}\n\n{format_failures(failures)}"
+        return output
+
+    @tool("remember_failure")
+    @budgeted(budget, "remember_failure")
+    def remember_failure(cause: str, summary: str, attempted: str = "") -> str:
+        """把这次放弃的原因记下来，避免下次在同款或同类游戏上重复踩坑。cause 只能填 no_candidates、ambiguous、value_not_in_memory、online_data、unsupported、unstable_locator、file_unsupported；summary 用一句话说明；attempted 每行一个已试方案。返回保存结果。"""
+        try:
+            record = service.remember_failure(cause, summary, attempted)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"已记录失败原因：{record.cause_label}",
+            "把原因用简单的话告诉玩家，不要展示内部错误码",
+        )
 
     @tool("remember_modification_lesson")
     @budgeted(budget, "remember_modification_lesson")
@@ -639,6 +671,7 @@ def create_game_tools(
         plan_route,
         recall_modification_lessons,
         remember_modification_lesson,
+        remember_failure,
         scan_game_value,
         refine_scan,
         read_scan,

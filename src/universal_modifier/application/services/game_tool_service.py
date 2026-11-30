@@ -10,6 +10,7 @@ from universal_modifier.application.services.file_modifier_service import (
 from universal_modifier.application.services.route_planner import plan_route
 from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
+from universal_modifier.domain.models.failure_memory import FailureCause, FailureRecord
 from universal_modifier.domain.models.file_target import FileFieldBinding, FileFormat
 from universal_modifier.domain.models.game_identity import GameIdentity
 from universal_modifier.domain.models.game_profile import GameProfile, RoutePlan
@@ -36,6 +37,7 @@ from universal_modifier.domain.models.modifier import (
 from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.experience import ExperienceRepository
+from universal_modifier.domain.ports.failure import FailureMemoryRepository
 from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
 from universal_modifier.domain.ports.game_identity import GameIdentityProvider
 from universal_modifier.domain.ports.game_support import GameSupportInspector
@@ -108,6 +110,7 @@ class GameToolService:
         support: GameSupportInspector | None = None,
         saves: SaveLocator | None = None,
         identity: GameIdentityProvider | None = None,
+        failures: FailureMemoryRepository | None = None,
     ) -> None:
         """注入游戏、运行时、内存、经验库和可选后端，初始化后返回空。"""
         self.workspace = workspace
@@ -122,6 +125,7 @@ class GameToolService:
         self._support = support
         self._saves = saves
         self._identity = identity
+        self._failures = failures
         self._support_report: GameSupportReport | None = None
         self._profile: GameProfile | None = None
         self._route_plan: RoutePlan | None = None
@@ -138,11 +142,12 @@ class GameToolService:
         """汇总引擎、支持范围、存档和配置文件，返回游戏画像。"""
         if self._profile is not None:
             return self._profile
-        identity = (
-            self._identity.inspect(self.workspace)
-            if self._identity is not None
-            else None
-        )
+        identity: GameIdentity | None = None
+        if self._identity is not None:
+            try:
+                identity = self._identity.inspect(self.workspace)
+            except (OSError, RuntimeError, ValueError):
+                identity = None
         config_files: tuple[str, ...] = ()
         if self._files is not None:
             try:
@@ -768,6 +773,65 @@ class GameToolService:
             include_general=include_general,
             limit=limit,
         )
+
+    def remember_failure(
+        self,
+        cause: str,
+        summary: str,
+        attempted: str = "",
+    ) -> FailureRecord:
+        """记录一次放弃尝试的原因和已试方案，返回失败记录。"""
+        if self._failures is None:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前没有可用的失败记忆存储",
+                "请直接告诉玩家这次没有做成，并说明原因",
+            )
+        try:
+            parsed_cause = FailureCause(cause.strip().casefold())
+        except ValueError:
+            options = "、".join(item.value for item in FailureCause)
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                f"cause 只支持：{options}",
+                "请从上面选一个最接近的原因",
+            ) from None
+        text = summary.strip()
+        if not text:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "失败说明不能为空",
+                "请用一句话写清为什么这次放弃",
+            )
+        profile = self.game_profile()
+        record = FailureRecord(
+            game_key=self._game_key(),
+            game_name=self.workspace.name,
+            engine=profile.engine,
+            cause=parsed_cause,
+            summary=text[:300],
+            attempted=tuple(
+                line.strip() for line in attempted.splitlines() if line.strip()
+            ),
+            support_verdict=profile.support.verdict.value,
+            executable_sha256=profile.executable_sha256,
+        )
+        self._failures.save(record)
+        return record
+
+    def recall_failures(self, limit: int = 4) -> list[FailureRecord]:
+        """检索同款游戏和同引擎的失败记录，返回列表。"""
+        if self._failures is None:
+            return []
+        engine = ""
+        if self._profile is not None:
+            engine = self._profile.engine
+        elif self._identity is not None:
+            try:
+                engine = self._identity.inspect(self.workspace).engine
+            except (OSError, RuntimeError, ValueError):
+                engine = ""
+        return self._failures.search(self._game_key(), engine, limit)
 
     def _game_key(self) -> str:
         """生成按游戏目录区分的稳定经验键，返回字符串。"""
