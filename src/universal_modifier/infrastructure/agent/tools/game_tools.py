@@ -101,7 +101,8 @@ def format_scan_session(session: ScanSession) -> str:
     if len(session.candidates) > MAX_REFINEMENT_CANDIDATES:
         lines.append(
             "候选过多，无法有效筛选。不要继续调用 refine_scan 或反复扫描同一个数字。"
-            "请告诉用户：这个数字在游戏里出现太多次，请改成一个更独特、不常见的新数值后告诉我。"
+            "请告诉用户：这个数字在游戏里出现太多次。请照常玩一下、让这个数值自然变化，"
+            "然后告诉我变化后的数字。不要要求玩家把数值改成某个指定数字。"
         )
         return "\n".join(lines)
     lines.append("部分候选：")
@@ -126,10 +127,10 @@ def scan_next_step(session: ScanSession) -> str:
     if not session.candidates:
         return (
             "确认这个数值正显示在游戏画面上；换一种数值类型重新扫描，"
-            "或让玩家改成一个更独特的数字后再试"
+            "或者请玩家照常改变一次数值后告诉我新的数字"
         )
     if len(session.candidates) > MAX_REFINEMENT_CANDIDATES:
-        return "请让玩家把这个数值改成一个更独特、不常见的新数字，然后告诉我新值"
+        return "请让玩家照常花费或获得这个数值，改变之后告诉我现在是多少"
     if len(session.candidates) <= 10:
         return "可以让玩家再改变一次这个数值，用 refine_scan 缩小到唯一候选后再 create_modifier"
     return "请让玩家改变一次这个数值，用新的当前值调用 refine_scan 继续筛选"

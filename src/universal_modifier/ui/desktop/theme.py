@@ -98,6 +98,11 @@ def application_stylesheet() -> str:
         color: #98a3b5;
         border-color: #e9edf4;
     }
+    QPushButton#SendButton:disabled, QPushButton#SmallButton:disabled {
+        background: #edf1f7;
+        color: #8592a8;
+        border-color: #e0e7f1;
+    }
     QFrame#SelectionCard, QFrame#PendingCard {
         background: #f4f7ff;
         border: 1px solid #dfe7fb;
@@ -129,6 +134,32 @@ def application_stylesheet() -> str:
     }
     QScrollArea {
         border: none;
+        background: transparent;
+    }
+    QScrollArea#ChatHistory {
+        background: #f7f9fd;
+        border: 1px solid #e3eaf5;
+        border-radius: 12px;
+    }
+    QWidget#ChatMessages {
+        background: #f7f9fd;
+    }
+    QScrollArea#ChatHistory QScrollBar:vertical {
+        background: transparent;
+        width: 10px;
+        margin: 4px 2px;
+    }
+    QScrollArea#ChatHistory QScrollBar::handle:vertical {
+        background: #b7c5db;
+        border-radius: 3px;
+        min-height: 28px;
+    }
+    QScrollArea#ChatHistory QScrollBar::add-line:vertical,
+    QScrollArea#ChatHistory QScrollBar::sub-line:vertical {
+        height: 0px;
+    }
+    QScrollArea#ChatHistory QScrollBar::add-page:vertical,
+    QScrollArea#ChatHistory QScrollBar::sub-page:vertical {
         background: transparent;
     }
     QListWidget#SessionList {
@@ -192,8 +223,8 @@ def application_stylesheet() -> str:
         color: #294ba8;
     }
     QFrame#AssistantBubble {
-        background: #f3f5f9;
-        border: 1px solid #e8ecf2;
+        background: #ffffff;
+        border: 1px solid #e1e8f3;
         border-radius: 11px;
     }
     QFrame#UserBubble {
@@ -202,14 +233,22 @@ def application_stylesheet() -> str:
         border-radius: 11px;
     }
     QLabel#BubbleRole {
-        color: #758198;
-        font-size: 10px;
+        color: #596982;
+        font-size: 11px;
         font-weight: 700;
     }
-    QLabel#BubbleText {
+    QTextEdit#BubbleText {
+        background: transparent;
+        border: none;
         color: #26324a;
         font-size: 13px;
-        line-height: 1.5;
+    }
+    QLabel#ChatStatus {
+        background: #edf3ff;
+        color: #375692;
+        border-radius: 8px;
+        font-size: 12px;
+        padding: 8px 11px;
     }
     QLabel#EmptyTitle {
         color: #35415a;

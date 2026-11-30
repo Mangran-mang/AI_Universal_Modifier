@@ -3,7 +3,12 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from universal_modifier.domain.models.session_archive import SavedGameSession, SessionMessage
+from universal_modifier.domain.models.conversation import MessageRole
+from universal_modifier.domain.models.session_archive import (
+    MAX_CONTEXT_MESSAGES,
+    SavedGameSession,
+    SessionMessage,
+)
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.session_archive import SessionArchiveRepository
 
@@ -23,12 +28,16 @@ class GameSessionArchiveService:
         self,
         workspace: GameWorkspace,
         messages: Sequence[SessionMessage],
+        context_messages: Sequence[SessionMessage] | None = None,
     ) -> None:
         """保存游戏会话和最新聊天记录，保存后返回空。"""
         now = datetime.now(UTC)
         existing = {
             item.workspace_id: item for item in self._repository.load_all()
         }.get(workspace.id)
+        context = existing.context_messages if existing is not None else None
+        if context_messages is not None:
+            context = tuple(context_messages)
         session = SavedGameSession(
             workspace_id=workspace.id,
             name=workspace.name,
@@ -37,12 +46,31 @@ class GameSessionArchiveService:
             messages=tuple(messages),
             created_at=existing.created_at if existing is not None else workspace.created_at,
             updated_at=now,
+            context_messages=context,
         )
         self._repository.save(session)
 
     def delete_session(self, workspace_id: str) -> None:
         """删除一个游戏会话存档，完成后返回空。"""
         self._repository.delete(workspace_id)
+
+    def context_from_saved(self, session: SavedGameSession) -> tuple[SessionMessage, ...]:
+        """读取已保存的 AI 记忆，或从旧版聊天记录恢复最近的问答。"""
+        if session.context_messages is not None:
+            return session.context_messages
+        context: list[SessionMessage] = []
+        pending: SessionMessage | None = None
+        for message in session.messages:
+            if message.role is MessageRole.USER:
+                pending = message
+            elif message.role is MessageRole.ASSISTANT:
+                if message.content.startswith("已记录：你开始了新的一局。"):
+                    context.clear()
+                    pending = None
+                elif pending is not None:
+                    context.extend((pending, message))
+                    pending = None
+        return tuple(context[-MAX_CONTEXT_MESSAGES:])
 
     def workspace_from_saved(self, session: SavedGameSession) -> GameWorkspace:
         """把存档会话还原为工作区，返回不含旧进程号的工作区。"""

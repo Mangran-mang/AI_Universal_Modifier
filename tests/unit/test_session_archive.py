@@ -2,12 +2,11 @@
 
 import tempfile
 import unittest
-from datetime import UTC, datetime
 from pathlib import Path
 
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
 from universal_modifier.domain.models.conversation import MessageRole
-from universal_modifier.domain.models.session_archive import SavedGameSession, SessionMessage
+from universal_modifier.domain.models.session_archive import SessionMessage
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.infrastructure.persistence.sessions.session_repository import JsonSessionArchiveRepository
 
@@ -58,6 +57,27 @@ class JsonSessionArchiveTest(unittest.TestCase):
             self.assertEqual(len(sessions), 1)
             self.assertEqual(sessions[0].messages[0].content, "第二次保存")
             self.assertGreaterEqual(sessions[0].updated_at, sessions[0].created_at)
+
+    def test_legacy_context_respects_new_run_and_empty_context_stays_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = GameSessionArchiveService(JsonSessionArchiveRepository(root))
+            workspace = GameWorkspace(name="游戏A", executable_path=None, directory=root)
+            messages = (
+                SessionMessage(MessageRole.USER, "上一局有 50 金币"),
+                SessionMessage(MessageRole.ASSISTANT, "收到"),
+                SessionMessage(MessageRole.ASSISTANT, "已记录：你开始了新的一局。"),
+                SessionMessage(MessageRole.USER, "新一局只有 5 金币"),
+                SessionMessage(MessageRole.ASSISTANT, "收到新数值"),
+                SessionMessage(MessageRole.USER, "尚未回复的消息"),
+            )
+            service.save_session(workspace, messages)
+            self.assertEqual(service.context_from_saved(service.load_sessions()[0]), messages[3:5])
+
+            service.save_session(workspace, messages, ())
+            saved = service.load_sessions()[0]
+            self.assertEqual(service.context_from_saved(saved), ())
+            self.assertEqual(saved.messages, messages)
 
 
 if __name__ == "__main__":

@@ -238,10 +238,10 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ToolError) as context:
             self.service.refine_scan(session.id, "2")
         self.assertIs(context.exception.status, ToolStatus.AMBIGUOUS)
-        self.assertIn("更独特", context.exception.next_step)
+        self.assertIn("照常", context.exception.next_step)
         output = format_scan_session(session)
         self.assertIn("候选过多", output)
-        self.assertIn("更独特", output)
+        self.assertIn("照常", output)
 
     def test_auto_type_uses_double_for_love_games(self) -> None:
         """检查 LÖVE/Lua 游戏自动使用 double，并返回空。"""

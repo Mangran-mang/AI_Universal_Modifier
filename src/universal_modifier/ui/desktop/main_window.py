@@ -100,6 +100,7 @@ class MainWindow(QMainWindow):
         self._agent_sessions: dict[str, GameAgentSession] = {}
         self._agent_worker: AgentChatWorker | None = None
         self._agent_page: GameSessionPage | None = None
+        self._agent_input = ""
         self._apply_worker: ModifierApplyWorker | None = None
         self._apply_page: GameSessionPage | None = None
         self._validation_worker: ModifierValidationWorker | None = None
@@ -271,10 +272,14 @@ class MainWindow(QMainWindow):
         self,
         workspace: GameWorkspace,
         restored_messages: list[tuple[str, bool]] | None = None,
+        context_messages: tuple[SessionMessage, ...] = (),
     ) -> GameSessionPage:
         """创建并登记一个游戏会话页面，返回页面组件。"""
-        page = GameSessionPage(workspace, restored_messages=restored_messages)
+        page = GameSessionPage(
+            workspace, restored_messages=restored_messages, context_messages=context_messages
+        )
         page.chat_panel.message_sent.connect(self.handle_user_message)
+        page.chat_panel.reset_memory_requested.connect(lambda: self.reset_conversation_memory(page))
         page.modifier_panel.apply_requested.connect(self.apply_modifier_values)
         page.modifier_panel.validation_requested.connect(self.validate_persistent_modifier)
         page.new_run_requested.connect(self.handle_new_run)
@@ -335,7 +340,9 @@ class MainWindow(QMainWindow):
                 (item.content, item.role is MessageRole.USER)
                 for item in saved.messages
             ]
-            page = self.create_session_page(workspace, messages or None)
+            page = self.create_session_page(
+                workspace, messages or None, self._session_archive.context_from_saved(saved)
+            )
             restored.append((workspace, page))
         if restored:
             workspace, page = restored[0]
@@ -360,6 +367,7 @@ class MainWindow(QMainWindow):
             self._session_archive.save_session(
                 page.workspace,
                 self.session_messages(page),
+                page.context_messages,
             )
         except (OSError, RuntimeError):
             return
@@ -368,6 +376,7 @@ class MainWindow(QMainWindow):
         """切换到指定游戏会话并同步左侧选中状态，完成后返回空。"""
         self.current_workspace = workspace
         self.session_stack.setCurrentWidget(page)
+        page.chat_panel.scroll_to_bottom()
         self.workspace_panel.select_workspace(workspace.id)
         self.pack_button.setEnabled(True)
         self.status_label.setText(f"当前游戏：{workspace.name} · 独立会话")
@@ -410,7 +419,7 @@ class MainWindow(QMainWindow):
         if page is None or workspace is None:
             self.status_label.setText("请先从左侧添加并选择游戏")
             return
-        if self._agent_worker is not None and self._agent_worker.isRunning():
+        if self._agent_worker is not None:
             page.chat_panel.add_message("上一条还在处理中，请稍等几秒。", is_user=False)
             self.save_session_page(page)
             return
@@ -430,10 +439,10 @@ class MainWindow(QMainWindow):
         if agent_session is None:
             try:
                 agent_session = self._agent_session_factory(workspace)
-                prior_messages = page.chat_panel.history_snapshot()
-                if prior_messages and prior_messages[-1][1]:
-                    prior_messages = prior_messages[:-1]
-                agent_session.restore_visible_history(prior_messages)
+                agent_session.restore_visible_history([
+                    (message.content, message.role is MessageRole.USER)
+                    for message in page.context_messages
+                ])
             except (ValueError, RuntimeError, OSError) as error:
                 page.chat_panel.add_message(f"暂时无法开始分析：{error}", is_user=False)
                 self.status_label.setText("AI 初始化失败")
@@ -466,6 +475,7 @@ class MainWindow(QMainWindow):
         worker.finished.connect(worker.deleteLater)
         self._agent_worker = worker
         self._agent_page = page
+        self._agent_input = text
         self._start_token_drain()
         worker.start()
 
@@ -493,9 +503,20 @@ class MainWindow(QMainWindow):
         page.chat_panel.set_busy(False)
         self.save_session_page(page)
 
+    def reset_conversation_memory(self, page: GameSessionPage) -> None:
+        """重置当前游戏的 AI 对话记忆并保留可见聊天记录。"""
+        if self._agent_page is page:
+            return
+        session = self._agent_sessions.get(page.workspace.id)
+        if session is not None:
+            session.restore_visible_history(())
+        page.context_messages = ()
+        page.chat_panel.add_message("已重置 AI 记忆。之前的聊天记录仍可查看。", is_user=False)
+        self.save_session_page(page)
+
     def handle_new_run(self, page: GameSessionPage) -> None:
         """清空上一局数据并提示用户重新描述目标，完成后返回空。"""
-        agent_busy = self._agent_worker is not None and self._agent_worker.isRunning()
+        agent_busy = self._agent_worker is not None
         apply_busy = self._apply_worker is not None and self._apply_worker.isRunning()
         if agent_busy or apply_busy:
             page.chat_panel.add_message(
@@ -514,6 +535,7 @@ class MainWindow(QMainWindow):
                 return
         latest = None
         session.start_new_run()
+        page.context_messages = ()
         lister = getattr(session.toolkit.service, "list_modifiers", None)
         if callable(lister):
             try:
@@ -573,6 +595,7 @@ class MainWindow(QMainWindow):
         page = self._agent_page if self._page_is_alive(self._agent_page) else None
         if page is not None:
             page.chat_panel.finish_stream(result.reply)
+            page.remember_exchange(self._agent_input.strip(), result.reply)
             page.chat_panel.set_busy(False)
             if result.modifier is not None:
                 page.modifier_panel.show_definition(result.modifier)
@@ -588,6 +611,7 @@ class MainWindow(QMainWindow):
             self.save_session_page(page)
         self._agent_page = None
         self._agent_worker = None
+        self._agent_input = ""
 
     def fail_agent_turn(self, message: str) -> None:
         """结束流式回复、显示失败原因并恢复输入，完成后返回空。"""
@@ -604,6 +628,7 @@ class MainWindow(QMainWindow):
             self.save_session_page(page)
         self._agent_page = None
         self._agent_worker = None
+        self._agent_input = ""
         self.status_label.setText("AI 分析未完成")
 
     def open_experience_packs(self) -> None:

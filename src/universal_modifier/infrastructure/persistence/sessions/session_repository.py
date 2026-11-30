@@ -7,12 +7,17 @@ from datetime import datetime
 from pathlib import Path
 
 from universal_modifier.domain.models.conversation import MessageRole
-from universal_modifier.domain.models.session_archive import SavedGameSession, SessionMessage
+from universal_modifier.domain.models.session_archive import (
+    MAX_ARCHIVE_MESSAGES,
+    MAX_CONTEXT_MESSAGE_CHARS,
+    MAX_CONTEXT_MESSAGES,
+    SavedGameSession,
+    SessionMessage,
+)
 
 _FILE_LOCK = threading.Lock()
 SCHEMA_VERSION = 1
 MAX_SESSIONS = 100
-MAX_MESSAGES = 200
 
 
 class JsonSessionArchiveRepository:
@@ -80,7 +85,7 @@ class JsonSessionArchiveRepository:
 
     def _session_to_dict(self, session: SavedGameSession) -> dict:
         """把会话模型转换为可写入 JSON 的字典，返回字典。"""
-        return {
+        data = {
             "workspace_id": session.workspace_id,
             "name": session.name,
             "executable_path": (
@@ -89,35 +94,54 @@ class JsonSessionArchiveRepository:
             "directory": str(session.directory),
             "messages": [
                 {"role": message.role.value, "content": message.content}
-                for message in session.messages[-MAX_MESSAGES:]
+                for message in session.messages[-MAX_ARCHIVE_MESSAGES:]
             ],
             "created_at": session.created_at.isoformat(),
             "updated_at": session.updated_at.isoformat(),
         }
+        if session.context_messages is not None:
+            data["context_messages"] = [
+                {"role": message.role.value, "content": message.content[:MAX_CONTEXT_MESSAGE_CHARS]}
+                for message in session.context_messages[-MAX_CONTEXT_MESSAGES:]
+            ]
+        return data
 
     def _message_to_session(self, data: dict) -> SavedGameSession:
         """把 JSON 字典转换为会话模型，返回会话对象。"""
-        raw_messages = data.get("messages", [])
-        if not isinstance(raw_messages, list):
-            raise ValueError("聊天记录格式错误")
-        messages: list[SessionMessage] = []
-        for item in raw_messages[-MAX_MESSAGES:]:
-            role = MessageRole(str(item["role"]))
-            if role not in (MessageRole.USER, MessageRole.ASSISTANT):
-                continue
-            messages.append(
-                SessionMessage(role=role, content=str(item["content"])[:4000])
-            )
+        messages = self._read_messages(data.get("messages", []), MAX_ARCHIVE_MESSAGES)
+        raw_context = data.get("context_messages")
+        context = (
+            self._read_messages(raw_context, MAX_CONTEXT_MESSAGES, MAX_CONTEXT_MESSAGE_CHARS)
+            if raw_context is not None
+            else None
+        )
         executable = data.get("executable_path")
         return SavedGameSession(
             workspace_id=str(data["workspace_id"]),
             name=str(data["name"])[:80],
             executable_path=Path(executable) if executable else None,
             directory=Path(str(data["directory"])),
-            messages=tuple(messages),
+            messages=messages,
             created_at=datetime.fromisoformat(str(data["created_at"])),
             updated_at=datetime.fromisoformat(str(data["updated_at"])),
+            context_messages=context,
         )
+
+    @staticmethod
+    def _read_messages(
+        raw_messages: object, limit: int, character_limit: int | None = None
+    ) -> tuple[SessionMessage, ...]:
+        if not isinstance(raw_messages, list):
+            raise ValueError("聊天记录格式错误")
+        messages: list[SessionMessage] = []
+        for item in raw_messages[-limit:]:
+            role = MessageRole(str(item["role"]))
+            if role not in (MessageRole.USER, MessageRole.ASSISTANT):
+                continue
+            messages.append(
+                SessionMessage(role=role, content=str(item["content"])[:character_limit])
+            )
+        return tuple(messages)
 
     def _atomic_write(self, data: dict) -> None:
         """原子写入存档文档，写入完成后返回空。"""

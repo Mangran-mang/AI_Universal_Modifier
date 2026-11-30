@@ -7,6 +7,10 @@ from pathlib import Path
 from universal_modifier.domain.models.common import utc_now
 from universal_modifier.domain.models.conversation import MessageRole
 
+MAX_CONTEXT_MESSAGES = 16
+MAX_CONTEXT_MESSAGE_CHARS = 4000
+MAX_ARCHIVE_MESSAGES = 200
+
 
 @dataclass(frozen=True, slots=True)
 class SessionMessage:
@@ -27,3 +31,4 @@ class SavedGameSession:
     messages: tuple[SessionMessage, ...] = ()
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    context_messages: tuple[SessionMessage, ...] | None = None

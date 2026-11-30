@@ -6,12 +6,13 @@ from typing import Any
 
 from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 
 from universal_modifier.infrastructure.config.model_settings import ModelSettings
 from universal_modifier.domain.models.modifier import ModifierDefinition
+from universal_modifier.domain.models.session_archive import MAX_CONTEXT_MESSAGE_CHARS, MAX_CONTEXT_MESSAGES
 from universal_modifier.bootstrap.tool_container import GameToolkit
 
 SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对象是完全不懂技术的普通玩家。
@@ -29,13 +30,14 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 8. 游戏没有运行、数值找不到或候选无法收敛时，用简单中文告诉用户下一步怎么做，例如先进入一局、让数值显示在画面上、修改一次数值后再继续。
 9. 回复要短、直接、像向导，不要输出工具返回的原始内容，不要使用技术术语。
 10. 每次生成修改器就代表一个任务结束。用户开始新需求时，不要复用旧的扫描会话、候选地址或进程号；先通过 list_modifiers 查看已有修改器，再重新确认当前游戏状态和数值。
-11. 如果扫描工具提示“候选过多，无法有效筛选”，立即停止调用扫描工具，直接用简单的话告诉用户：这个数字在游戏里出现太多次，请改成一个更独特、不常见的新数值后再告诉你。
+11. 如果扫描工具提示“候选过多，无法有效筛选”，立即停止调用扫描工具，用简单的话请玩家照常玩一下、让这个数值自然变化，然后告诉他变化后是多少。绝对不要要求玩家把数值改成某个指定数字，玩家通常无法精确控制；也不要评价数值“够不够独特”。
 12. 用户重启游戏后想继续用已有修改器时，先让用户提供每个字段当前画面上的数值，再调用 validate_persistent_modifier 核对；不要把用户想改成的新数值当作当前值。验证失败就停止写入旧地址，改为重新扫描。只有工具明确返回“持久可用”后才能说可以长期自动恢复。
-13. 每次工具返回都以“状态：”开头，按状态处理：need_observation 表示还需要玩家看一眼游戏或改变一次数值；ambiguous 表示候选不唯一，要请玩家换一个更独特的数字；stale_context 表示游戏或对局已经变了，要重新确认当前状态；unsupported 表示这款游戏暂时没有可用路线，直接告诉玩家做不到；budget_exceeded 表示这次尝试已经到上限，先停下来说明情况。
+13. 每次工具返回都以“状态：”开头，按状态处理：need_observation 表示还需要玩家看一眼游戏或改变一次数值；ambiguous 表示候选不唯一，要请玩家照常改变一次数值再报出新数字；stale_context 表示游戏或对局已经变了，要重新确认当前状态；unsupported 表示这款游戏暂时没有可用路线，直接告诉玩家做不到；budget_exceeded 表示这次尝试已经到上限，先停下来说明情况。
 14. 走文件路线时（plan_route 推荐存档路线，或内存扫描反复失败后决定改用文件），先用 read_file_field 读出当前值核对，再用 preview_file_change 给玩家看差异，最后用 apply_file_change 提交；expected_current 必须填玩家确认过的当前值，不能自己编。写入成功后必须提醒玩家回游戏重新加载存档或重启游戏。如果 inspect_game 里没有找到任何存档位置，不要反复调用 list_config_files。
 15. 确定一条路线走不通、准备告诉玩家做不到之前，先调用 remember_failure 记下原因和已经试过的方案。recall_modification_lessons 会带出同款或同引擎的失败记录，这些做法不要再重复。
 16. 存档是 .db 或 .sqlite 文件时，先用 inspect_sqlite 看表结构和可改字段。如果结论是只有二进制字段，直接告诉玩家通用工具改不了，不要尝试。确实有普通数值字段时，按 read_sqlite_field → preview_sqlite_change → apply_sqlite_change 顺序执行，key_column 一般填 rowid，key_value 用真实读到的键值，不能编。
-17. 玩家说“接着上次继续”，或者对话里已经提示上次的扫描还留着时，先调用 resume_last_scan 拿到会话 ID，再问这个数值现在是多少，然后用 refine_scan 带上这个会话继续筛选。不要从头重新扫描。
+17. 玩家说“接着上次继续”、对话提示上次的扫描还留着，或你上一轮让玩家改变数值而他已提供新值时，调用 resume_last_scan 获取当前有效的扫描会话。已有新值就用它继续筛选，否则先询问新值。只有确认没有可继续的扫描时才考虑新扫描。
+18. 玩家只能“照常玩，然后告诉我现在是多少”。任何情况下都不要要求玩家把游戏里的数值调整成某个特定数字，也不要一次问多个数值。每轮只需要一个信息：现在显示的是多少。
 """
 
 AgentBuilder = Callable[[ModelSettings, str, Sequence[BaseTool]], Any]
@@ -117,8 +119,8 @@ class GameAgentSession:
     def restore_visible_history(self, messages: Sequence[tuple[str, bool]]) -> None:
         """从界面存档恢复最近可见对话，完成后返回空。"""
         self._history = []
-        for text, is_user in messages[-12:]:
-            content = str(text).strip()
+        for text, is_user in messages[-MAX_CONTEXT_MESSAGES:]:
+            content = text.strip()[:MAX_CONTEXT_MESSAGE_CHARS]
             if not content:
                 continue
             self._history.append(
@@ -156,7 +158,7 @@ class GameAgentSession:
         agent = self._agent_builder(settings, api_key, self._toolkit.tools)
         input_messages = [*self._history, HumanMessage(content=text)]
         if on_token is not None and hasattr(agent, "astream"):
-            result_messages, reply = await self._stream_agent(
+            reply = await self._stream_agent(
                 agent,
                 input_messages,
                 on_token,
@@ -172,11 +174,6 @@ class GameAgentSession:
                 else list(input_messages)
             )
             reply = self._final_reply(result_messages)
-        self._history = [
-            message
-            for message in result_messages
-            if not isinstance(message, SystemMessage)
-        ]
         new_modifiers = [
             item
             for item in self._toolkit.service.list_modifiers()
@@ -184,8 +181,11 @@ class GameAgentSession:
         ]
         new_modifiers.sort(key=lambda item: item.created_at, reverse=True)
         new_modifier = new_modifiers[0] if new_modifiers else None
-        if new_modifier is not None:
-            self._history = self._compact_completed_task(self._history)
+        self._history.extend((
+            HumanMessage(content=text[:MAX_CONTEXT_MESSAGE_CHARS]),
+            AIMessage(content=reply[:MAX_CONTEXT_MESSAGE_CHARS]),
+        ))
+        self._history = self._history[-MAX_CONTEXT_MESSAGES:]
         return AgentTurnResult(reply=reply, modifier=new_modifier)
 
     async def _stream_agent(
@@ -193,8 +193,8 @@ class GameAgentSession:
         agent: Any,
         input_messages: list[BaseMessage],
         on_token: Callable[[str], None],
-    ) -> tuple[list[BaseMessage], str]:
-        """流式执行 Agent 并收集最终状态，返回完整消息和最终回复。"""
+    ) -> str:
+        """流式执行 Agent 并收集最终状态，返回最终回复。"""
         final_messages: list[BaseMessage] = list(input_messages)
         async for event in agent.astream(
             {"messages": input_messages},
@@ -216,10 +216,7 @@ class GameAgentSession:
                 text = message_content_text(getattr(chunk, "content", ""))
                 if text:
                     on_token(text)
-        reply = self._final_reply(final_messages)
-        if not isinstance(final_messages[-1] if final_messages else None, AIMessage):
-            final_messages.append(AIMessage(content=reply))
-        return final_messages, reply
+        return self._final_reply(final_messages)
 
     def _log_agent_error(self, error: BaseException) -> None:
         """把 Agent 异常交给支持日志的回调，记录后返回空。"""
@@ -243,27 +240,12 @@ class GameAgentSession:
             return str(event[0]), event[1]
         return None, None
 
-    def _compact_completed_task(
-        self,
-        messages: list[BaseMessage],
-    ) -> list[BaseMessage]:
-        """移除已完成任务的工具中间记录，返回精简后的可见对话。"""
-        compacted = [
-            message
-            for message in messages
-            if isinstance(message, HumanMessage)
-            or (
-                isinstance(message, AIMessage)
-                and not getattr(message, "tool_calls", None)
-                and message_content_text(message.content)
-            )
-        ]
-        return compacted[-20:]
-
     def _final_reply(self, messages: Sequence[BaseMessage]) -> str:
         """读取最后一条 AI 文本，返回适合用户显示的回复。"""
         for message in reversed(messages):
-            if isinstance(message, AIMessage):
+            if isinstance(message, HumanMessage):
+                break
+            if isinstance(message, AIMessage) and not message.tool_calls:
                 text = message_content_text(message.content)
                 if text:
                     return text

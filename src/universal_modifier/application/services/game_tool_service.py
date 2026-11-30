@@ -261,7 +261,7 @@ class GameToolService:
             raise ToolError(
                 ToolStatus.AMBIGUOUS,
                 "当前数值候选过多，无法有效筛选",
-                "请让玩家把这个数值改成一个更独特、不常见的新数字，再重新扫描新值",
+                "请让玩家照常花费或获得这个数值，改变之后告诉我现在是多少，再重新筛选",
             )
         status = self.require_running_process()
         self._require_session_process(session, status)

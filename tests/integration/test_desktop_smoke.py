@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
 from universal_modifier.application.services.game_selection_service import GameSelectionService
@@ -28,6 +29,7 @@ from universal_modifier.ui.desktop.dialogs.model_dialog import ModelSettingsDial
 from universal_modifier.ui.desktop.dialogs.session_details_dialog import SessionDetailsDialog
 from universal_modifier.bootstrap.experience_pack_container import build_experience_pack_service
 from universal_modifier.ui.desktop.main_window import MainWindow
+from universal_modifier.ui.desktop.panels.chat_panel import HISTORY_PAGE_SIZE, ChatPanel, MessageText
 from universal_modifier.ui.desktop.panels.modifier_panel import ModifierPanel, ScalarInput
 
 
@@ -332,7 +334,61 @@ class DesktopSmokeTest(unittest.TestCase):
         self.assertIsNone(second_window.current_workspace.process_id)
         texts = [text for text, _is_user in second_window.chat_panel.history_snapshot()]
         self.assertIn("我想修改金币", texts)
+        second_window.chat_panel.input.setPlainText("现在有 500")
+        second_window.chat_panel.send_current_message()
+        self.wait_for_agent(second_window)
+        session = second_window._agent_sessions[workspace.id]
+        self.assertEqual(session.restored_messages, [
+            ("我想修改金币", True),
+            ("已收到：我想修改金币", False),
+        ])
+        second_window.chat_panel.reset_memory_button.click()
+        self.assertEqual(session.restored_messages, [])
         second_window.close()
+        saved = archive.load_sessions()[0]
+        self.assertEqual(archive.context_from_saved(saved), ())
+        self.assertIn("现在有 500", [message.content for message in saved.messages])
+
+    def test_chat_scrolls_to_latest_after_restore_and_stream_layout(self) -> None:
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        panel.resize(480, 520)
+        messages = [(f"第 {index} 条消息" * 12, index % 2 == 0) for index in range(52)]
+        panel.restore_messages(messages)
+        panel.show()
+        QTest.qWait(30)
+        bar = panel.scroll_area.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual(panel.messages_layout.count(), HISTORY_PAGE_SIZE + 1)
+        latest = panel.messages_layout.itemAt(HISTORY_PAGE_SIZE - 1).widget()
+        latest_bottom = latest.geometry().bottom() - bar.value()
+        self.assertGreater(latest_bottom, 0)
+        self.assertLess(latest_bottom, panel.scroll_area.viewport().height())
+
+        panel.older_messages_button.click()
+        QTest.qWait(30)
+        self.assertEqual(bar.value(), 0)
+        self.assertEqual(panel.messages_layout.count(), HISTORY_PAGE_SIZE * 2 + 1)
+        self.assertEqual(panel.history_snapshot(), messages)
+
+        panel.add_message("最新问题", is_user=True)
+        panel.append_stream("回复内容\n" * 35)
+        QTest.qWait(100)
+        self.assertEqual(bar.value(), bar.maximum())
+        panel.finish_stream("最终回复")
+        QTest.qWait(30)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual(panel.history_snapshot()[-1], ("最终回复", False))
+
+        long_text = "x" * 900
+        panel.add_message(long_text, is_user=True)
+        QTest.qWait(30)
+        body = panel.messages_layout.itemAt(panel.messages_layout.count() - 2).widget()
+        content = body.findChild(MessageText)
+        self.assertEqual(content.toPlainText(), long_text)
+        self.assertGreater(content.height(), content.fontMetrics().height() * 2)
+        self.assertEqual(bar.value(), bar.maximum())
 
     def test_games_have_independent_sessions(self) -> None:
         """检查不同游戏对话隔离且同一游戏不重复建会话，并返回空。"""

@@ -13,6 +13,7 @@ from universal_modifier.infrastructure.agent.runtime.game_agent import (
     default_agent_builder,
 )
 from universal_modifier.domain.models.modifier import ModifierDefinition, ModifierField, ModifierValueType
+from universal_modifier.domain.models.session_archive import MAX_CONTEXT_MESSAGES
 
 
 class FakeGameService:
@@ -172,6 +173,22 @@ class GameAgentSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(second_messages), 3)
         self.assertFalse(any(isinstance(item, ToolMessage) for item in second_messages))
         self.assertIs(fake_agent.configs[0]["callbacks"][0], callback)
+
+    async def test_history_stays_bounded_when_no_new_modifier_is_created(self) -> None:
+        service = FakeGameService()
+        toolkit = SimpleNamespace(tools=[], service=service)
+        agent = FakeAgent(service)
+        session = GameAgentSession(toolkit, agent_builder=lambda *_args: agent)
+        settings = ModelSettings.from_preset(MODEL_PRESETS[0])
+
+        for index in range(11):
+            await session.send(f"第 {index} 条消息", settings, "sk-test")
+
+        messages = agent.calls[-1]["messages"]
+        self.assertEqual(len(messages), MAX_CONTEXT_MESSAGES + 1)
+        self.assertEqual(messages[0].content, "第 2 条消息")
+        self.assertEqual(messages[-1].content, "第 10 条消息")
+        self.assertFalse(any(isinstance(message, ToolMessage) for message in messages))
 
 
 if __name__ == "__main__":

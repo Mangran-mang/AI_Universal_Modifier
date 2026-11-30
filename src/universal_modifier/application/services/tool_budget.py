@@ -46,7 +46,7 @@ class ToolBudget:
                 raise ToolError(
                     ToolStatus.BUDGET_EXCEEDED,
                     f"本次任务已经扫描 {self._max_scan_calls} 次，超过上限",
-                    "请停止扫描，告诉玩家这个数值暂时定位不到，需要换一个更独特的数值或稍后再试",
+                    "请停止扫描，告诉玩家这个数值暂时定位不到，稍后改变数值后再试",
                 )
         failures = self._failures.get((tool_name, signature), 0)
         if failures >= self._repeat_failure_limit:
