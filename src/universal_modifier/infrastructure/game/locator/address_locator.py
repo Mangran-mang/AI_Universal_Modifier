@@ -16,6 +16,9 @@ from universal_modifier.application.services.game_adapter_registry import (
     GameAdapterRegistry,
 )
 from universal_modifier.domain.models.memory_scan import MemoryValueType
+from universal_modifier.infrastructure.game.memory.pointer_paths import (
+    find_pointer_paths,
+)
 from universal_modifier.infrastructure.game.memory.windows_memory import (
     USER_SPACE_END,
     USER_SPACE_START,
@@ -74,6 +77,41 @@ class WindowsAddressLocator:
         if aob_locator is not None:
             locators.append(aob_locator)
         return tuple(locators)
+
+    def build_pointer_chains(
+        self,
+        process_id: int,
+        address: int,
+        pointer_size: int = 8,
+        max_depth: int = 3,
+        max_results: int = 6,
+        max_scan_bytes: int = 128 * 1024 * 1024,
+    ) -> tuple[PointerChainLocator, ...]:
+        """为堆上的目标地址反向搜索指针链，返回候选定位器。"""
+        if not hasattr(self._memory, "iter_writable_regions"):
+            return ()
+        modules = self._modules.list_modules(process_id)
+        if not modules:
+            return ()
+        paths = find_pointer_paths(
+            self._memory,
+            modules,
+            process_id,
+            address,
+            pointer_size=pointer_size,
+            max_depth=max_depth,
+            max_results=max_results,
+            max_scan_bytes=max_scan_bytes,
+        )
+        return tuple(
+            PointerChainLocator(
+                module_name=path.module_name,
+                static_offset=path.static_offset,
+                offsets=path.offsets,
+                pointer_size=path.pointer_size,
+            )
+            for path in paths
+        )
 
     def resolve(self, process_id: int, locator: AddressLocator) -> int:
         """在当前进程解析一个定位器，返回可读目标地址。"""

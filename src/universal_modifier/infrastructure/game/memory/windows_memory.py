@@ -481,6 +481,15 @@ class WindowsProcessMemory:
                     break
         return {name: sorted(addresses) for name, addresses in results.items()}
 
+    def iter_writable_regions(
+        self,
+        process_id: int,
+        end_address: int = USER_SPACE_END,
+    ) -> Iterable[tuple[int, int]]:
+        """遍历目标进程的可写区域，返回起始地址和区域大小。"""
+        with open_process(process_id) as handle:
+            yield from self._iter_writable_regions(handle, end_address)
+
     def _iter_writable_regions(
         self,
         handle: int,

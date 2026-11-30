@@ -47,6 +47,7 @@ from universal_modifier.domain.ports.modifier import (
 MAX_BINDING_ADDRESSES = 10
 MAX_SCAN_RESULTS = 200000
 DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
+MAX_POINTER_SCAN_ADDRESSES = 2
 CONFIG_SUFFIXES = frozenset({".json", ".ini", ".cfg", ".conf", ".properties", ".xml"})
 MAX_CONFIG_SCAN_ENTRIES = 4000
 MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024
@@ -60,6 +61,12 @@ def modifier_type_for(memory_type: MemoryValueType) -> ModifierValueType:
     if memory_type in (MemoryValueType.INT32, MemoryValueType.INT64):
         return ModifierValueType.INTEGER
     return ModifierValueType.FLOAT
+
+
+def pointer_size_for(status: GameRuntimeStatus) -> int:
+    """按进程架构选择指针宽度，返回 4 或 8。"""
+    architecture = (status.architecture or "").casefold()
+    return 4 if architecture in {"x86", "i386"} else 8
 
 
 def preferred_memory_type(engine: str) -> MemoryValueType:
@@ -765,6 +772,8 @@ class GameToolService:
             status.executable_path.name if status.executable_path is not None else ""
         )
         game_builder = getattr(self._locators, "build_game_locator", None)
+        chain_builder = getattr(self._locators, "build_pointer_chains", None)
+        chain_scanned = 0
         candidates: list[LocatorCandidate] = []
         for address in addresses:
             try:
@@ -789,6 +798,20 @@ class GameToolService:
                 except (OSError, RuntimeError, ValueError):
                     game_locators = ()
                 locators = tuple(game_locators) + tuple(locators)
+            if (
+                not locators
+                and callable(chain_builder)
+                and chain_scanned < MAX_POINTER_SCAN_ADDRESSES
+            ):
+                chain_scanned += 1
+                try:
+                    locators = chain_builder(
+                        status.process_id,
+                        address,
+                        pointer_size_for(status),
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    locators = ()
             candidates.append(LocatorCandidate(address=address, locators=locators))
         return tuple(candidates)
 
