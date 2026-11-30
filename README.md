@@ -42,14 +42,34 @@ No injection, no code hooks, no anti-cheat bypass.
 
 前置条件：Windows 10/11 x64、Python 3.12+、一个模型 API Key（默认支持 DeepSeek，也可填兼容 OpenAI 接口的服务）。
 
+### 第一次：装依赖
+
 ```powershell
 cd AI_Universal_Modifier
 
-# 创建虚拟环境并安装依赖（使用 uv 或 pip 均可）
+# 使用 uv（推荐）
 uv sync
-# 或者：python -m venv .venv; .\.venv\Scripts\pip install -r requirements.txt
+# 或者用 pip
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+```
 
-# 启动
+### 之后：双击启动
+
+安装完依赖后，直接双击项目根目录下的 `launch.bat` 即可，不会留下黑色控制台窗口。
+
+| 脚本 | 用途 |
+| --- | --- |
+| `launch.bat` | 正常启动，无控制台窗口，双击即用 |
+| `launch-debug.bat` | 排查问题用，保留控制台并显示退出码和错误 |
+
+双击时可能闪过一下黑框，这是 Windows 执行 `.bat` 的正常现象，程序起来后就会消失。
+
+如果双击后没有任何反应，改用 `launch-debug.bat` 查看报错，或者查看 `data\启动错误.log`。
+
+也可以直接用命令行启动：
+
+```powershell
 .\.venv\Scripts\python.exe .\launcher.py
 ```
 
