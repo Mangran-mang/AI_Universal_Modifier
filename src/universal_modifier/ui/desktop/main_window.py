@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
 from universal_modifier.application.services.game_selection_service import GameSelectionService
@@ -498,15 +499,20 @@ class MainWindow(QMainWindow):
             self.status_label.setText("已切换到新对局，等待你重新描述目标")
         self.save_session_page(page)
 
+    @staticmethod
+    def _page_is_alive(page: GameSessionPage | None) -> bool:
+        """判断会话页面底层控件是否仍然存在，返回布尔值。"""
+        return page is not None and isValid(page)
+
     def append_agent_token(self, text: str) -> None:
         """把后台流式文本追加到当前游戏气泡，完成后返回空。"""
         page = self._agent_page
-        if page is not None:
+        if self._page_is_alive(page):
             page.chat_panel.append_stream(text)
 
     def finish_agent_turn(self, result: AgentTurnResult) -> None:
         """结束流式回复并显示生成结果，完成后返回空。"""
-        page = self._agent_page
+        page = self._agent_page if self._page_is_alive(self._agent_page) else None
         if page is not None:
             page.chat_panel.finish_stream(result.reply)
             page.chat_panel.set_busy(False)
@@ -527,7 +533,7 @@ class MainWindow(QMainWindow):
 
     def fail_agent_turn(self, message: str) -> None:
         """结束流式回复、显示失败原因并恢复输入，完成后返回空。"""
-        page = self._agent_page
+        page = self._agent_page if self._page_is_alive(self._agent_page) else None
         if page is not None:
             page.chat_panel.cancel_stream()
             page.chat_panel.set_busy(False)

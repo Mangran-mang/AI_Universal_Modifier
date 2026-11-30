@@ -17,6 +17,10 @@ from PySide6.QtWidgets import (
 
 from universal_modifier.domain.models.workspace import GameWorkspace
 
+# 流式文本合并渲染间隔：模型每秒可能推送上百个片段，
+# 逐个 setText 会让 QLabel 在 QScrollArea 里反复重排，严重时出现原生崩溃。
+STREAM_RENDER_INTERVAL_MS = 60
+
 
 class MessageInput(QPlainTextEdit):
     """支持回车发送、Shift 加回车换行的输入框。"""
@@ -49,6 +53,7 @@ class ChatPanel(QFrame):
         self._stream_row: QWidget | None = None
         self._stream_label: QLabel | None = None
         self._stream_text = ""
+        self._pending_stream_text = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 22, 20, 18)
         layout.setSpacing(12)
@@ -82,6 +87,11 @@ class ChatPanel(QFrame):
         self.scroll_timer = QTimer(self)
         self.scroll_timer.setSingleShot(True)
         self.scroll_timer.timeout.connect(self.scroll_to_bottom)
+
+        self.stream_timer = QTimer(self)
+        self.stream_timer.setSingleShot(True)
+        self.stream_timer.setInterval(STREAM_RENDER_INTERVAL_MS)
+        self.stream_timer.timeout.connect(self.flush_stream)
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -172,21 +182,33 @@ class ChatPanel(QFrame):
         self._stream_row = row
         self._stream_label = content
         self._stream_text = ""
+        self._pending_stream_text = ""
         self.scroll_timer.start(0)
 
     def append_stream(self, text: str) -> None:
-        """把新到的流式文本追加到当前 AI 气泡，更新后返回空。"""
+        """缓存流式文本并按固定间隔刷新气泡，更新后返回空。"""
         if not text:
             return
         if self._stream_row is None:
             self.begin_stream()
-        self._stream_text += text
+        self._pending_stream_text += text
+        if not self.stream_timer.isActive():
+            self.stream_timer.start()
+
+    def flush_stream(self) -> None:
+        """把缓存的流式文本合并写入气泡，完成后返回空。"""
+        if not self._pending_stream_text:
+            return
+        pending = self._pending_stream_text
+        self._pending_stream_text = ""
+        self._stream_text += pending
         if self._stream_label is not None:
             self._stream_label.setText(self._stream_text)
         self.scroll_timer.start(0)
 
     def finish_stream(self, final_text: str = "") -> None:
         """结束当前流式消息并用最终文本校准，完成后返回空。"""
+        self.flush_stream()
         if self._stream_row is None:
             if final_text.strip():
                 self.add_message(final_text, is_user=False)
@@ -199,13 +221,16 @@ class ChatPanel(QFrame):
         self._stream_row = None
         self._stream_label = None
         self._stream_text = ""
+        self._pending_stream_text = ""
         self.scroll_timer.start(0)
 
     def cancel_stream(self) -> None:
         """保留已收到的部分流式文本并结束消息，完成后返回空。"""
+        self.flush_stream()
         self._stream_row = None
         self._stream_label = None
         self._stream_text = ""
+        self._pending_stream_text = ""
         self.scroll_timer.start(0)
 
     def scroll_to_bottom(self) -> None:
