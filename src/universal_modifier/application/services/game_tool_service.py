@@ -387,6 +387,44 @@ class GameToolService:
         """读取当前游戏已有修改器，并返回修改器列表。"""
         return self._modifiers.list_for_workspace(self.workspace.id)
 
+    def latest_scan_summary(self) -> str:
+        """返回上次未完成扫描的可读提示，没有可恢复会话时返回空文本。"""
+        reader = getattr(self._scan_sessions, "latest_for_workspace", None)
+        if not callable(reader):
+            return ""
+        try:
+            session = reader(self.workspace.id)
+        except (ValueError, RuntimeError, OSError):
+            return ""
+        if session is None or not session.candidates:
+            return ""
+        return (
+            f"上次的扫描还留着：{session.value_type.value} 数值 "
+            f"{session.target_value}，候选 {len(session.candidates)} 个。"
+            "如果游戏还是同一个进程，直接告诉我这个数值现在是多少，我接着往下筛。"
+        )
+
+    def resume_last_scan(self) -> ScanSession:
+        """取回上次未完成的扫描会话，返回会话，没有时抛出异常。"""
+        reader = getattr(self._scan_sessions, "latest_for_workspace", None)
+        if not callable(reader):
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                "当前没有可接着用的扫描",
+                "请让玩家确认画面当前值，重新扫描一次",
+            )
+        try:
+            session = reader(self.workspace.id)
+        except (ValueError, RuntimeError, OSError):
+            session = None
+        if session is None or not session.candidates:
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                "没有找到可以接着用的扫描记录",
+                "请让玩家确认画面上这个数值现在是多少，重新开始一次扫描",
+            )
+        return session
+
     def start_new_run(self) -> tuple[int, int]:
         """清除上一局的临时数据并保留可验证规则，返回扫描和临时修改器数量。"""
         cleared_scans = self._scan_sessions.clear_for_workspace(self.workspace.id)

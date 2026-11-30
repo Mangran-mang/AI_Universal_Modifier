@@ -440,6 +440,7 @@ class MainWindow(QMainWindow):
                 self.save_session_page(page)
                 return
             self._agent_sessions[workspace.id] = agent_session
+            self._append_resume_hint(page, agent_session)
 
         if page.modifier_panel.current_definition is None:
             page.modifier_panel.show_pending(text)
@@ -467,6 +468,30 @@ class MainWindow(QMainWindow):
         self._agent_page = page
         self._start_token_drain()
         worker.start()
+
+    def _append_resume_hint(
+        self,
+        page: GameSessionPage,
+        agent_session: GameAgentSession,
+    ) -> None:
+        """把上次没做完的扫描提示补进对话，完成后返回空。"""
+        toolkit = getattr(agent_session, "toolkit", None)
+        service = getattr(toolkit, "service", None)
+        reader = getattr(service, "latest_scan_summary", None)
+        if not callable(reader):
+            return
+        try:
+            summary = reader()
+        except (ValueError, RuntimeError, OSError):
+            return
+        if not summary:
+            return
+        history = page.chat_panel.history_snapshot()
+        if history and not history[-1][1] and history[-1][0] == summary:
+            return
+        page.chat_panel.add_message(summary, is_user=False)
+        page.chat_panel.set_busy(False)
+        self.save_session_page(page)
 
     def handle_new_run(self, page: GameSessionPage) -> None:
         """清空上一局数据并提示用户重新描述目标，完成后返回空。"""

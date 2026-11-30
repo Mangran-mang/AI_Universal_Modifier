@@ -101,6 +101,10 @@ class ScanSessionRepository(Protocol):
         """按标识读取扫描会话，并返回会话或空值。"""
         ...
 
+    def latest_for_workspace(self, workspace_id: str) -> ScanSession | None:
+        """返回指定游戏最近一次扫描会话，没有时返回空值。"""
+        ...
+
     def clear_for_workspace(self, workspace_id: str) -> int:
         """清除指定游戏的全部扫描会话，返回清除数量。"""
         ...

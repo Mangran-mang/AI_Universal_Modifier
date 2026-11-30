@@ -688,6 +688,23 @@ def create_game_tools(
             "告诉玩家需要完全退出游戏再重新启动才会生效",
         )
 
+    @tool("resume_last_scan")
+    @budgeted(budget, "resume_last_scan")
+    def resume_last_scan() -> str:
+        """取回上次没做完的扫描会话。玩家说“接着上次继续”或重启后发现进度还在时使用。返回扫描会话 ID、数值类型、当前候选数量。"""
+        try:
+            session = service.resume_last_scan()
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"扫描会话：{session.id}\n"
+            f"目标类型：{session.value_type.value}\n"
+            f"上次数值：{session.target_value}\n"
+            f"当前候选：{len(session.candidates)} 个",
+            "请让玩家说出这个数值现在是多少，再用 refine_scan 传这个会话 ID 继续筛选",
+        )
+
     @tool("read_scan")
     @budgeted(budget, "read_scan")
     def read_scan(session_id: str) -> str:
@@ -833,6 +850,7 @@ def create_game_tools(
         scan_game_value,
         refine_scan,
         read_scan,
+        resume_last_scan,
         create_modifier,
         list_modifiers,
         validate_persistent_modifier,

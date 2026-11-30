@@ -19,7 +19,7 @@ from universal_modifier.infrastructure.persistence.audit.jsonl_write_audit impor
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.infrastructure.config.paths import data_directory
 from universal_modifier.infrastructure.persistence.modifiers.json_modifier_repository import JsonModifierRepository
-from universal_modifier.infrastructure.persistence.in_memory.scan_sessions import InMemoryScanSessionRepository
+from universal_modifier.infrastructure.persistence.sessions.scan_sessions import JsonScanSessionRepository
 from universal_modifier.infrastructure.persistence.experiences.experience_pack_store import JsonExperiencePackStore
 from universal_modifier.infrastructure.persistence.experiences.experience_repository import JsonlExperienceRepository
 from universal_modifier.infrastructure.persistence.experiences.failure_memory import JsonlFailureMemoryRepository
@@ -68,7 +68,7 @@ def build_game_toolkit(
     data_root = data_directory or project_data_directory()
     runtime = PsutilGameRuntime()
     memory = WindowsProcessMemory()
-    scan_sessions = InMemoryScanSessionRepository()
+    scan_sessions = JsonScanSessionRepository(data_root / "扫描会话")
     modifiers = JsonModifierRepository(data_root / "修改器", workspace)
     locators = WindowsAddressLocator(
         memory,
