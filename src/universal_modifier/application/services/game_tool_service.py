@@ -10,6 +10,10 @@ from universal_modifier.application.services.file_modifier_service import (
 from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
 from universal_modifier.domain.models.file_target import FileFieldBinding, FileFormat
+from universal_modifier.domain.models.game_support import (
+    GameSupportReport,
+    SupportVerdict,
+)
 from universal_modifier.domain.models.locator import LocatorCandidate
 from universal_modifier.domain.models.memory_scan import (
     MAX_REFINEMENT_CANDIDATES,
@@ -30,6 +34,7 @@ from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.experience import ExperienceRepository
 from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
+from universal_modifier.domain.ports.game_support import GameSupportInspector
 from universal_modifier.domain.ports.locator import AddressLocatorProvider
 from universal_modifier.domain.ports.memory_access import (
     GameRuntimeProbe,
@@ -95,8 +100,9 @@ class GameToolService:
         experiences: ExperienceRepository,
         locators: AddressLocatorProvider | None = None,
         files: FileModifierService | None = None,
+        support: GameSupportInspector | None = None,
     ) -> None:
-        """注入游戏、运行时、内存、经验库和可选文件后端，初始化后返回空。"""
+        """注入游戏、运行时、内存、经验库和可选后端，初始化后返回空。"""
         self.workspace = workspace
         self._runtime = runtime
         self._memory = memory
@@ -106,6 +112,16 @@ class GameToolService:
         self._experiences = experiences
         self._locators = locators
         self._files = files
+        self._support = support
+        self._support_report: GameSupportReport | None = None
+
+    def game_support(self) -> GameSupportReport:
+        """判断当前游戏是否属于支持范围，返回可行性结论。"""
+        if self._support is None:
+            return GameSupportReport(verdict=SupportVerdict.OFFLINE_LIKELY)
+        if self._support_report is None:
+            self._support_report = self._support.inspect(self.workspace.directory)
+        return self._support_report
 
     def game_status(self) -> GameRuntimeStatus:
         """检查当前游戏进程，并返回运行状态。"""
@@ -199,6 +215,13 @@ class GameToolService:
         description: str = "",
     ) -> ModifierDefinition:
         """从扫描会话生成并保存修改器，返回修改器定义。"""
+        report = self.game_support()
+        if report.verdict is SupportVerdict.REFUSED:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                report.summary,
+                "请直接告诉玩家这款游戏不支持修改，不要继续扫描",
+            )
         session = self._get_session(session_id)
         status = self.require_running_process()
         self._require_session_process(session, status)

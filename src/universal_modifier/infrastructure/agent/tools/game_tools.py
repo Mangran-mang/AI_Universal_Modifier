@@ -14,6 +14,7 @@ from universal_modifier.application.services.game_tool_service import GameToolSe
 from universal_modifier.application.services.tool_budget import ToolBudget
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodScope
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
+from universal_modifier.domain.models.game_support import SupportVerdict
 from universal_modifier.domain.models.memory_scan import MAX_REFINEMENT_CANDIDATES, ScanSession
 from universal_modifier.domain.models.modifier import ModifierDefinition, ModifierScalar
 from universal_modifier.domain.models.tool_outcome import (
@@ -221,6 +222,36 @@ def create_game_tools(
             f"游戏正在运行\n进程：{status.process_name}\n"
             f"PID：{status.process_id}\n引擎：{status.engine}\n"
             f"路径：{status.executable_path}"
+        )
+
+    @tool("check_game_support")
+    @budgeted(budget, "check_game_support")
+    def check_game_support() -> str:
+        """判断当前游戏是否属于支持范围。每个新任务开始时先调用一次。返回离线可尝试、疑似联网或拒绝修改三种结论。"""
+        try:
+            report = service.game_support()
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        reasons = "\n".join(f"- {item}" for item in report.reasons) or "无"
+        markers = "、".join(report.markers) or "无"
+        detail = f"{report.summary}\n原因：\n{reasons}\n证据：{markers}"
+        if report.verdict is SupportVerdict.REFUSED:
+            return format_tool_status(
+                ToolStatus.UNSUPPORTED,
+                detail,
+                "直接告诉玩家这款游戏不支持修改，不要开始扫描，也不要尝试绕过",
+            )
+        if report.verdict is SupportVerdict.ONLINE_SUSPECTED:
+            return format_tool_status(
+                ToolStatus.UNSUPPORTED,
+                detail,
+                "先把数据可能在服务器上的情况告诉玩家，问清楚这个数值是不是纯本地存档；"
+                "玩家明确坚持后再继续，并提醒改动可能被服务器覆盖",
+            )
+        return format_tool_status(
+            ToolStatus.OK,
+            detail,
+            "按单机流程继续：先确认玩家想改什么，以及画面上当前显示的数值",
         )
 
     @tool("recall_modification_lessons")
@@ -537,6 +568,7 @@ def create_game_tools(
 
     tools: list[BaseTool] = [
         get_game_status,
+        check_game_support,
         recall_modification_lessons,
         remember_modification_lesson,
         scan_game_value,
