@@ -6,10 +6,16 @@ import re
 import tempfile
 import time
 from datetime import datetime
+from collections.abc import Mapping
 from pathlib import Path
 
 from universal_modifier.domain.models.audit import WriteAuditEvent, WriteChannel
-from universal_modifier.domain.models.file_target import FileFieldBinding, FileFormat
+from universal_modifier.domain.models.file_target import (
+    ROOT_INSTALL,
+    ROOT_LABELS,
+    FileFieldBinding,
+    FileFormat,
+)
 from universal_modifier.domain.models.modifier import ModifierScalar, ModifierValueType
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.audit import WriteAuditLog
@@ -33,17 +39,34 @@ class FileModifierService:
         self._workspace = workspace
         self._backup_directory = backup_directory
         self._audit = audit
+        self._save_roots: dict[str, Path] = {}
+
+    def register_save_roots(self, roots: Mapping[str, Path]) -> None:
+        """登记勘察阶段发现的存档根目录，写入时只允许这些位置。"""
+        self._save_roots = {key: Path(value) for key, value in roots.items()}
 
     def resolve_path(self, binding: FileFieldBinding) -> Path:
-        """把相对路径解析为游戏目录下的真实路径，越界时抛出值错误。"""
+        """把相对路径解析为所属根目录下的真实路径，越界时抛出值错误。"""
         binding.validate()
-        root = self._workspace.directory.resolve()
+        root = self._root_directory(binding.root)
         target = (root / binding.relative_path.replace("\\", "/")).resolve()
         if target != root and root not in target.parents:
-            raise ValueError("文件路径超出了游戏目录，已拒绝访问")
+            raise ValueError("文件路径超出了存档目录，已拒绝访问")
         if not target.is_file():
             raise ValueError(f"没有找到文件：{binding.relative_path}")
         return target
+
+    def _root_directory(self, root_name: str) -> Path:
+        """按存档位置类别返回允许写入的根目录，未确认时抛出值错误。"""
+        if root_name == ROOT_INSTALL:
+            return self._workspace.directory.resolve()
+        root = self._save_roots.get(root_name)
+        if root is None:
+            label = ROOT_LABELS.get(root_name, root_name)
+            raise ValueError(
+                f"还没有确认{label}里的存档位置，请先运行一次游戏侦察再修改"
+            )
+        return root.resolve()
 
     def read_current(self, binding: FileFieldBinding) -> ModifierScalar:
         """读取字段当前值，返回按字段类型转换后的数值。"""
@@ -86,6 +109,7 @@ class FileModifierService:
     ) -> FileChangeResult:
         """备份原文件后原子写入新值并复核，返回修改结果。"""
         started = time.perf_counter()
+        target_path = self._safe_path_text(binding)
         try:
             result = self._apply_checked(binding, new_value, expected_current)
         except Exception as error:
@@ -96,6 +120,7 @@ class FileModifierService:
                 started,
                 False,
                 f"{type(error).__name__}: {error}",
+                target_path,
             )
             raise
         self._record_audit(
@@ -105,8 +130,17 @@ class FileModifierService:
             started,
             result.success,
             result.message,
+            target_path,
+            str(result.backup_path) if result.backup_path is not None else "",
         )
         return result
+
+    def _safe_path_text(self, binding: FileFieldBinding) -> str:
+        """尽力取出目标文件的绝对路径，取不到时返回空文本。"""
+        try:
+            return str(self.resolve_path(binding))
+        except (ValueError, OSError):
+            return ""
 
     def _apply_checked(
         self,
@@ -155,6 +189,8 @@ class FileModifierService:
         started: float,
         success: bool,
         detail: str,
+        target_path: str = "",
+        backup_path: str = "",
     ) -> None:
         """把一次文件写入尝试记入审计日志，未配置审计时返回空。"""
         if self._audit is None:
@@ -171,6 +207,9 @@ class FileModifierService:
             detail=detail,
             duration_ms=int((time.perf_counter() - started) * 1000),
             target_description=f"文件 {binding.relative_path}",
+            workspace_name=self._workspace.name,
+            target_path=target_path,
+            backup_path=backup_path,
         )
         try:
             self._audit.record(event)

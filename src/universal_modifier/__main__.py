@@ -14,6 +14,7 @@ from universal_modifier.infrastructure.config.model_settings import (
     ModelSettings,
     ModelSettingsStore,
 )
+from universal_modifier.infrastructure.persistence.audit.jsonl_write_audit import JsonlWriteAuditLog
 from universal_modifier.infrastructure.persistence.sessions.session_repository import JsonSessionArchiveRepository
 from universal_modifier.infrastructure.game.locator.process_explorer import PsutilProcessExplorer
 from universal_modifier.bootstrap.agent_container import build_game_agent_session
@@ -83,6 +84,7 @@ def main() -> int:
     session_archive = GameSessionArchiveService(
         JsonSessionArchiveRepository(data_root)
     )
+    write_audit = JsonlWriteAuditLog(data_root / "日志" / "写入审计.jsonl")
     window = MainWindow(
         store,
         selection_service,
@@ -92,6 +94,8 @@ def main() -> int:
         build_game_agent_session,
         session_archive=session_archive,
         modifier_service_factory=build_modifier_service,
+        write_manifest_reader=lambda: write_audit.read_recent(200),
+        data_directory_text=str(data_root),
     )
     window.show()
     return app.exec()

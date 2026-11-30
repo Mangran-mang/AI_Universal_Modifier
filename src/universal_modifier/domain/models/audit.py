@@ -29,4 +29,7 @@ class WriteAuditEvent:
     duration_ms: int
     process_id: int | None = None
     target_description: str = "内存"
+    workspace_name: str = ""
+    target_path: str = ""
+    backup_path: str = ""
     recorded_at: datetime = field(default_factory=utc_now)

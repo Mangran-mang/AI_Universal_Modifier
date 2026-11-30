@@ -1,6 +1,6 @@
 """首次启动和设置按钮共用的模型选择对话框。"""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 from PySide6.QtWidgets import (
     QComboBox,
@@ -14,12 +14,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from universal_modifier.domain.models.write_manifest import WriteManifestEntry
 from universal_modifier.infrastructure.config.model_settings import (
     CUSTOM_MODEL_PRESET_ID,
     MODEL_PRESETS,
     ModelPreset,
     ModelSettings,
     is_valid_base_url,
+)
+from universal_modifier.ui.desktop.dialogs.write_manifest_dialog import (
+    WriteManifestDialog,
 )
 
 
@@ -32,11 +36,15 @@ class ModelSettingsDialog(QDialog):
         first_launch: bool = False,
         api_keys: Mapping[str, str] | None = None,
         parent: QWidget | None = None,
+        manifest_reader: Callable[[], Sequence[WriteManifestEntry]] | None = None,
+        data_directory_text: str = "",
     ) -> None:
         """构建模型、接口地址和密钥表单，初始化后返回空。"""
         super().__init__(parent)
         self._api_keys = dict(api_keys or {})
         self._api_key_skipped = False
+        self._manifest_reader = manifest_reader
+        self._data_directory_text = data_directory_text
         self.setWindowTitle("模型设置")
         self.setMinimumWidth(520)
         self.setMinimumHeight(650)
@@ -107,6 +115,16 @@ class ModelSettingsDialog(QDialog):
         note_layout.addWidget(note_text)
         layout.addWidget(note)
 
+        if manifest_reader is not None:
+            manifest_row = QHBoxLayout()
+            self.manifest_button = QPushButton("我改过哪些文件")
+            self.manifest_button.setObjectName("SecondaryButton")
+            self.manifest_button.setToolTip("查看本工具写入过的游戏文件和备份位置")
+            self.manifest_button.clicked.connect(self.open_write_manifest)
+            manifest_row.addWidget(self.manifest_button)
+            manifest_row.addStretch(1)
+            layout.addLayout(manifest_row)
+
         button_row = QHBoxLayout()
         self.skip_button = QPushButton("跳过，稍后配置")
         self.skip_button.setObjectName("SecondaryButton")
@@ -130,6 +148,21 @@ class ModelSettingsDialog(QDialog):
             self.model_id_input.setText(current.model_name)
             if current.base_url:
                 self.base_url_input.setText(current.base_url)
+
+    def open_write_manifest(self) -> None:
+        """打开写入清单，列出本工具改过的文件和备份，完成后返回空。"""
+        if self._manifest_reader is None:
+            return
+        try:
+            entries = self._manifest_reader()
+        except (OSError, RuntimeError, ValueError):
+            entries = []
+        dialog = WriteManifestDialog(
+            entries,
+            self._data_directory_text,
+            self,
+        )
+        dialog.exec()
 
     def update_description(self, _index: int | None = None) -> None:
         """同步当前预设的说明、模型标识、接口地址和密钥，更新后返回空。"""

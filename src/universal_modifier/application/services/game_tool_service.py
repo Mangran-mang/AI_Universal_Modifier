@@ -11,7 +11,11 @@ from universal_modifier.application.services.route_planner import plan_route
 from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
 from universal_modifier.domain.models.failure_memory import FailureCause, FailureRecord
-from universal_modifier.domain.models.file_target import FileFieldBinding, FileFormat
+from universal_modifier.domain.models.file_target import (
+    ROOT_INSTALL,
+    FileFieldBinding,
+    FileFormat,
+)
 from universal_modifier.domain.models.game_identity import GameIdentity
 from universal_modifier.domain.models.game_profile import GameProfile, RoutePlan
 from universal_modifier.domain.models.game_support import (
@@ -157,6 +161,11 @@ class GameToolService:
             except (ValueError, RuntimeError, OSError):
                 config_files = ()
         saves = self._saves.find(self.workspace) if self._saves is not None else ()
+        if self._files is not None and saves:
+            # 只把侦察到的存档目录登记为可写根，写入时仍然逐次核对归属。
+            self._files.register_save_roots(
+                {item.kind.value: item.path for item in reversed(saves)}
+            )
         self._profile = GameProfile(
             name=self.workspace.name,
             engine=identity.engine if identity is not None else "未知",
@@ -424,9 +433,12 @@ class GameToolService:
         file_format: str,
         selector: str,
         value_type: str = "integer",
+        location: str = ROOT_INSTALL,
     ) -> ModifierScalar:
         """读取存档或配置文件里的字段当前值，返回数值。"""
-        binding = self._file_binding(relative_path, file_format, selector, value_type)
+        binding = self._file_binding(
+            relative_path, file_format, selector, value_type, location
+        )
         return self._require_files().read_current(binding)
 
     def preview_file_change(
@@ -437,9 +449,12 @@ class GameToolService:
         new_value: str,
         expected_current: str = "",
         value_type: str = "integer",
+        location: str = ROOT_INSTALL,
     ) -> FileChangePreview:
         """生成文件修改预览，不写入磁盘，返回预览内容。"""
-        binding = self._file_binding(relative_path, file_format, selector, value_type)
+        binding = self._file_binding(
+            relative_path, file_format, selector, value_type, location
+        )
         expected = (
             self._parse_scalar(expected_current, binding.value_type)
             if expected_current.strip()
@@ -459,9 +474,12 @@ class GameToolService:
         new_value: str,
         expected_current: str,
         value_type: str = "integer",
+        location: str = ROOT_INSTALL,
     ) -> FileChangeResult:
         """核对当前值后备份并写入文件，返回修改结果。"""
-        binding = self._file_binding(relative_path, file_format, selector, value_type)
+        binding = self._file_binding(
+            relative_path, file_format, selector, value_type, location
+        )
         if not expected_current.strip():
             raise ToolError(
                 ToolStatus.NEED_OBSERVATION,
@@ -491,6 +509,7 @@ class GameToolService:
         file_format: str,
         selector: str,
         value_type: str,
+        location: str = ROOT_INSTALL,
     ) -> FileFieldBinding:
         """把工具参数转换为文件字段绑定，参数非法时抛出异常。"""
         try:
@@ -525,6 +544,7 @@ class GameToolService:
             relative_path=relative_path,
             selector=parts,
             value_type=parsed_type,
+            root=location.strip().casefold() or ROOT_INSTALL,
         )
         binding.validate()
         return binding

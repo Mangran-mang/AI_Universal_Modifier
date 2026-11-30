@@ -5,6 +5,24 @@ from enum import StrEnum
 
 from universal_modifier.domain.models.modifier import ModifierValueType
 
+ROOT_INSTALL = "install"
+# 允许写入的存档根类别，必须与侦察阶段报告过的存档位置对应。
+ROOT_KIND_NAMES: dict[str, str] = {
+    "local_low": "local_low",
+    "roaming": "roaming",
+    "local": "local",
+    "documents": "documents",
+    "steam_userdata": "steam_userdata",
+}
+ROOT_LABELS: dict[str, str] = {
+    ROOT_INSTALL: "游戏安装目录",
+    "local_low": "AppData\\LocalLow",
+    "roaming": "AppData\\Roaming",
+    "local": "AppData\\Local",
+    "documents": "我的文档",
+    "steam_userdata": "Steam 用户数据",
+}
+
 
 class FileFormat(StrEnum):
     """列出当前支持编辑的文本配置格式。"""
@@ -26,6 +44,7 @@ class FileFieldBinding:
     relative_path: str
     selector: tuple[str, ...]
     value_type: ModifierValueType
+    root: str = ROOT_INSTALL
     encoding: str = "utf-8"
 
     def validate(self) -> None:
@@ -34,7 +53,9 @@ class FileFieldBinding:
         if not path:
             raise ValueError("文件路径不能为空")
         if path.startswith(("/", "\\")) or ".." in path.replace("\\", "/").split("/"):
-            raise ValueError("文件路径必须是游戏目录内的相对路径")
+            raise ValueError("文件路径必须是所在目录内的相对路径")
+        if self.root != ROOT_INSTALL and self.root not in ROOT_KIND_NAMES:
+            raise ValueError(f"不支持的存档位置类别：{self.root}")
         if not self.selector:
             raise ValueError("必须指定要修改的字段位置")
         if self.format is FileFormat.INI and len(self.selector) > 2:

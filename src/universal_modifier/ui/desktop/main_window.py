@@ -1,6 +1,6 @@
 """AI 万能修改器主窗口，按游戏管理独立会话。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from PySide6.QtCore import Qt
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
+from universal_modifier.domain.models.write_manifest import WriteManifestEntry
 from universal_modifier.application.services.game_selection_service import GameSelectionService
 from universal_modifier.application.services.game_tool_service import GameToolService
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
@@ -73,6 +74,8 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
         session_archive: GameSessionArchiveService | None = None,
         modifier_service_factory: Callable[[GameWorkspace], GameToolService] | None = None,
+        write_manifest_reader: Callable[[], Sequence[WriteManifestEntry]] | None = None,
+        data_directory_text: str = "",
     ) -> None:
         """构建游戏会话容器并连接交互信号，初始化后返回空。"""
         super().__init__(parent)
@@ -84,6 +87,8 @@ class MainWindow(QMainWindow):
         self._agent_session_factory = agent_session_factory
         self._session_archive = session_archive
         self._modifier_service_factory = modifier_service_factory
+        self._write_manifest_reader = write_manifest_reader
+        self._data_directory_text = data_directory_text
         self.current_workspace: GameWorkspace | None = None
         self._sessions: dict[str, tuple[GameWorkspace, GameSessionPage]] = {}
         self._sessions_by_workspace_id: dict[str, tuple[GameWorkspace, GameSessionPage]] = {}
@@ -569,6 +574,8 @@ class MainWindow(QMainWindow):
             current=self._settings,
             api_keys=api_keys,
             parent=self,
+            manifest_reader=self._write_manifest_reader,
+            data_directory_text=self._data_directory_text,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return

@@ -451,14 +451,16 @@ def create_game_tools(
         file_format: str,
         selector: str,
         value_type: str = "integer",
+        location: str = "install",
     ) -> str:
-        """读取存档或配置文件里的一个字段。file_format 填 json 或 ini；selector 是字段路径，JSON 形如 player.money，INI 形如 Main.Speed；value_type 填 integer、float、boolean 或 string。返回文件里的当前值。"""
+        """读取存档或配置文件里的一个字段。file_format 填 json 或 ini；selector 是字段路径，JSON 形如 player.money，INI 形如 Main.Speed；value_type 填 integer、float、boolean 或 string；location 填 install、local_low、roaming、local、documents 或 steam_userdata，表示文件在哪个存档目录下。返回文件里的当前值。"""
         try:
             value = service.read_file_field(
                 relative_path,
                 file_format,
                 selector,
                 value_type,
+                location,
             )
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
@@ -477,8 +479,9 @@ def create_game_tools(
         new_value: str,
         expected_current: str = "",
         value_type: str = "integer",
+        location: str = "install",
     ) -> str:
-        """生成文件修改预览，不写入磁盘。返回修改前后的差异，供玩家确认。expected_current 填玩家确认的文件当前值，填了会先核对。"""
+        """生成文件修改预览，不写入磁盘。返回修改前后的差异，供玩家确认。expected_current 填玩家确认的文件当前值，填了会先核对；location 与 read_file_field 一致。"""
         try:
             preview = service.preview_file_change(
                 relative_path,
@@ -487,6 +490,7 @@ def create_game_tools(
                 new_value,
                 expected_current,
                 value_type,
+                location,
             )
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
@@ -505,8 +509,9 @@ def create_game_tools(
         new_value: str,
         expected_current: str,
         value_type: str = "integer",
+        location: str = "install",
     ) -> str:
-        """备份原文件后写入新值并读回核对。expected_current 必须是玩家确认过的文件当前值，对不上会拒绝写入。返回写入结果和备份位置。"""
+        """备份原文件后写入新值并读回核对。expected_current 必须是玩家确认过的文件当前值，对不上会拒绝写入；location 与 read_file_field 一致。返回写入结果和备份位置。"""
         try:
             result = service.apply_file_change(
                 relative_path,
@@ -515,6 +520,7 @@ def create_game_tools(
                 new_value,
                 expected_current,
                 value_type,
+                location,
             )
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)

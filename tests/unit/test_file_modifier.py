@@ -172,6 +172,50 @@ class FileModifierServiceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.service.read_current(binding)
 
+    def test_writes_to_registered_save_root(self) -> None:
+        """检查登记过的存档根目录可以被读写，并返回空。"""
+        save_root = Path(self._temporary.name) / "LocalLow" / "Vendor" / "Game"
+        save_root.mkdir(parents=True)
+        (save_root / "save.json").write_text('{"gold": 7}', encoding="utf-8")
+        self.service.register_save_roots({"local_low": save_root})
+        binding = FileFieldBinding(
+            format=FileFormat.JSON,
+            relative_path="save.json",
+            selector=("gold",),
+            value_type=ModifierValueType.INTEGER,
+            root="local_low",
+        )
+        self.assertEqual(self.service.read_current(binding), 7)
+        result = self.service.apply(binding, 99, expected_current=7)
+        self.assertTrue(result.success)
+        written = json.loads((save_root / "save.json").read_text(encoding="utf-8"))
+        self.assertEqual(written["gold"], 99)
+
+    def test_unregistered_save_root_is_rejected(self) -> None:
+        """检查没有登记过的存档根目录被拒绝，并返回空。"""
+        binding = FileFieldBinding(
+            format=FileFormat.JSON,
+            relative_path="save.json",
+            selector=("gold",),
+            value_type=ModifierValueType.INTEGER,
+            root="local_low",
+        )
+        with self.assertRaises(ValueError) as context:
+            self.service.read_current(binding)
+        self.assertIn("游戏侦察", str(context.exception))
+
+    def test_unknown_root_name_is_rejected(self) -> None:
+        """检查非法的存档位置类别在绑定校验时被拒绝，并返回空。"""
+        binding = FileFieldBinding(
+            format=FileFormat.JSON,
+            relative_path="save.json",
+            selector=("gold",),
+            value_type=ModifierValueType.INTEGER,
+            root="C:/Windows",
+        )
+        with self.assertRaises(ValueError):
+            self.service.read_current(binding)
+
     def test_ini_end_to_end(self) -> None:
         """检查 INI 文件也能完成读取和提交，并返回空。"""
         config = self.game_directory / "game.ini"
