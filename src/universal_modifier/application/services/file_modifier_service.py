@@ -22,6 +22,16 @@ from universal_modifier.domain.ports.audit import WriteAuditLog
 from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
 from universal_modifier.infrastructure.game.files.ini_document import IniDocument
 from universal_modifier.infrastructure.game.files.json_document import JsonDocument
+from universal_modifier.domain.models.sqlite_target import (
+    SqliteDatabaseInfo,
+    SqliteFieldBinding,
+)
+from universal_modifier.infrastructure.game.files.sqlite_store import (
+    backup_database,
+    inspect_database,
+    read_value,
+    update_value,
+)
 
 MAX_DIFF_LINES = 20
 
@@ -45,13 +55,18 @@ class FileModifierService:
         """登记勘察阶段发现的存档根目录，写入时只允许这些位置。"""
         self._save_roots = {key: Path(value) for key, value in roots.items()}
 
+    def resolve_target(self, relative_path: str, root: str = ROOT_INSTALL) -> Path:
+        """按存档位置类别解析目标路径，未登记或越界时抛出值错误。"""
+        root_directory = self._root_directory(root)
+        target = (root_directory / relative_path.replace("\\", "/")).resolve()
+        if target != root_directory and root_directory not in target.parents:
+            raise ValueError("文件路径超出了存档目录，已拒绝访问")
+        return target
+
     def resolve_path(self, binding: FileFieldBinding) -> Path:
         """把相对路径解析为所属根目录下的真实路径，越界时抛出值错误。"""
         binding.validate()
-        root = self._root_directory(binding.root)
-        target = (root / binding.relative_path.replace("\\", "/")).resolve()
-        if target != root and root not in target.parents:
-            raise ValueError("文件路径超出了存档目录，已拒绝访问")
+        target = self.resolve_target(binding.relative_path, binding.root)
         if not target.is_file():
             raise ValueError(f"没有找到文件：{binding.relative_path}")
         return target
@@ -181,6 +196,179 @@ class FileModifierService:
             backup_path=backup_path,
         )
 
+    def inspect_sqlite(
+        self,
+        relative_path: str,
+        root: str = ROOT_INSTALL,
+    ) -> SqliteDatabaseInfo:
+        """只读探测 SQLite 存档结构，返回探测结果。"""
+        path = self.resolve_target(relative_path, root)
+        if not path.is_file():
+            raise ValueError(f"没有找到数据库文件：{relative_path}")
+        return inspect_database(path)
+
+    def read_sqlite_field(self, binding: SqliteFieldBinding) -> ModifierScalar:
+        """读取 SQLite 字段当前值，返回按字段类型转换后的数值。"""
+        binding.validate()
+        path = self.resolve_target(binding.relative_path, binding.root)
+        if not path.is_file():
+            raise ValueError(f"没有找到数据库文件：{binding.relative_path}")
+        raw = read_value(
+            path,
+            binding.table,
+            binding.column,
+            binding.key_column,
+            binding.key_value,
+        )
+        return self._normalize(raw, binding.value_type)
+
+    def preview_sqlite_change(
+        self,
+        binding: SqliteFieldBinding,
+        new_value: ModifierScalar,
+        expected_current: ModifierScalar | None = None,
+    ) -> FileChangePreview:
+        """生成 SQLite 修改预览，不写入数据库，返回预览内容。"""
+        old_value = self.read_sqlite_field(binding)
+        if expected_current is not None and not _same_value(
+            old_value, expected_current
+        ):
+            raise ValueError(
+                f"数据库里的当前值和你说的一致吗？数据库里是 {old_value}，你给的是 {expected_current}"
+            )
+        path = self.resolve_target(binding.relative_path, binding.root)
+        key_text = f"{binding.key_column}={binding.key_value}"
+        return FileChangePreview(
+            path=path,
+            selector=(binding.table, binding.column, key_text),
+            old_value=old_value,
+            new_value=new_value,
+            diff_text=(
+                f"{binding.table}.{binding.column}（{key_text}）\n"
+                f"- {old_value}\n+ {new_value}"
+            ),
+        )
+
+    def apply_sqlite_change(
+        self,
+        binding: SqliteFieldBinding,
+        new_value: ModifierScalar,
+        expected_current: ModifierScalar,
+        channel: WriteChannel = WriteChannel.AI_TOOL,
+    ) -> FileChangeResult:
+        """备份整个数据库后更新字段并读回复核，返回修改结果。"""
+        started = time.perf_counter()
+        try:
+            target_path = str(self.resolve_target(binding.relative_path, binding.root))
+        except (ValueError, OSError):
+            target_path = ""
+        field_name = f"{binding.table}.{binding.column}"
+        try:
+            result = self._apply_sqlite_checked(binding, new_value, expected_current)
+        except Exception as error:
+            self._record_write(
+                field_name=field_name,
+                relative_path=binding.relative_path,
+                new_value=new_value,
+                channel=channel,
+                started=started,
+                success=False,
+                detail=f"{type(error).__name__}: {error}",
+                target_path=target_path,
+            )
+            raise
+        self._record_write(
+            field_name=field_name,
+            relative_path=binding.relative_path,
+            new_value=new_value,
+            channel=channel,
+            started=started,
+            success=result.success,
+            detail=result.message,
+            target_path=target_path,
+            backup_path=(
+                str(result.backup_path) if result.backup_path is not None else ""
+            ),
+        )
+        return result
+
+    def _apply_sqlite_checked(
+        self,
+        binding: SqliteFieldBinding,
+        new_value: ModifierScalar,
+        expected_current: ModifierScalar,
+    ) -> FileChangeResult:
+        """核对当前值、备份整库并更新字段，返回修改结果。"""
+        binding.validate()
+        path = self.resolve_target(binding.relative_path, binding.root)
+        if not path.is_file():
+            raise ValueError(f"没有找到数据库文件：{binding.relative_path}")
+        old_value = self._normalize(
+            read_value(
+                path,
+                binding.table,
+                binding.column,
+                binding.key_column,
+                binding.key_value,
+            ),
+            binding.value_type,
+        )
+        if not _same_value(old_value, expected_current):
+            return FileChangeResult(
+                success=False,
+                message=(
+                    f"数据库里的当前值已经变化：现在是 {old_value}，"
+                    f"和你确认的 {expected_current} 不一致，已停止写入"
+                ),
+            )
+        backup_path = backup_database(path, self._backup_target(path))
+        update_value(
+            path,
+            binding.table,
+            binding.column,
+            binding.key_column,
+            binding.key_value,
+            self._coerce_for_write(new_value, binding.value_type),
+        )
+        verified = self._normalize(
+            read_value(
+                path,
+                binding.table,
+                binding.column,
+                binding.key_column,
+                binding.key_value,
+            ),
+            binding.value_type,
+        )
+        if not _same_value(verified, new_value):
+            return FileChangeResult(
+                success=False,
+                message="写入后复核失败，数据库内容没有变成目标值，可以用备份恢复",
+                backup_path=backup_path,
+            )
+        return FileChangeResult(
+            success=True,
+            message=(
+                f"已写入并复核：{old_value} → {new_value}。"
+                "请回到游戏重新加载存档；如果游戏正在运行，先退出再启动"
+            ),
+            backup_path=backup_path,
+        )
+
+    def _coerce_for_write(
+        self,
+        value: ModifierScalar,
+        value_type: ModifierValueType,
+    ) -> int | float | str:
+        """把界面值转换为写入数据库的标量，返回标量。"""
+        if value_type is ModifierValueType.INTEGER:
+            return _to_int(value)
+        if value_type is ModifierValueType.FLOAT:
+            return _to_float(value)
+        if value_type is ModifierValueType.BOOLEAN:
+            return 1 if _to_bool(value) else 0
+        return str(value)
+
     def _record_audit(
         self,
         binding: FileFieldBinding,
@@ -192,10 +380,35 @@ class FileModifierService:
         target_path: str = "",
         backup_path: str = "",
     ) -> None:
+        """把一次文本文件写入记入审计日志，未配置审计时返回空。"""
+        self._record_write(
+            field_name=".".join(binding.selector),
+            relative_path=binding.relative_path,
+            new_value=new_value,
+            channel=channel,
+            started=started,
+            success=success,
+            detail=detail,
+            target_path=target_path,
+            backup_path=backup_path,
+        )
+
+    def _record_write(
+        self,
+        *,
+        field_name: str,
+        relative_path: str,
+        new_value: ModifierScalar,
+        channel: WriteChannel,
+        started: float,
+        success: bool,
+        detail: str,
+        target_path: str = "",
+        backup_path: str = "",
+    ) -> None:
         """把一次文件写入尝试记入审计日志，未配置审计时返回空。"""
         if self._audit is None:
             return
-        field_name = ".".join(binding.selector)
         event = WriteAuditEvent(
             workspace_id=self._workspace.id,
             modifier_id="",
@@ -206,7 +419,7 @@ class FileModifierService:
             success=success,
             detail=detail,
             duration_ms=int((time.perf_counter() - started) * 1000),
-            target_description=f"文件 {binding.relative_path}",
+            target_description=f"文件 {relative_path}",
             workspace_name=self._workspace.name,
             target_path=target_path,
             backup_path=backup_path,
@@ -247,18 +460,23 @@ class FileModifierService:
         return value
 
     def _backup(self, path: Path, original: str, encoding: str) -> Path:
-        """把原文件复制到备份目录，返回备份文件路径。"""
+        """把原文件内容备份到备份目录，返回备份文件路径。"""
+        backup_path = self._backup_target(path)
+        backup_path.write_text(original, encoding=encoding)
+        return backup_path
+
+    def _backup_target(self, path: Path) -> Path:
+        """生成不重名的备份文件路径，返回路径。"""
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self._workspace.name)
         target_dir = self._backup_directory / (safe_name or "未命名游戏")
         target_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = target_dir / f"{stamp}_{path.name}"
+        candidate = target_dir / f"{stamp}_{path.name}"
         counter = 1
-        while backup_path.exists():
-            backup_path = target_dir / f"{stamp}_{counter}_{path.name}"
+        while candidate.exists():
+            candidate = target_dir / f"{stamp}_{counter}_{path.name}"
             counter += 1
-        backup_path.write_text(original, encoding=encoding)
-        return backup_path
+        return candidate
 
 
 def _to_int(value: ModifierScalar) -> int:

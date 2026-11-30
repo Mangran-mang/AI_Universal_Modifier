@@ -536,6 +536,158 @@ def create_game_tools(
             "告诉玩家需要回到游戏重新加载存档或重启游戏才会生效",
         )
 
+    @tool("inspect_sqlite")
+    @budgeted(budget, "inspect_sqlite")
+    def inspect_sqlite(relative_path: str, location: str = "install") -> str:
+        """只读探测一个 SQLite 存档：有哪些表、字段类型、行数，以及哪些字段可以修改。返回数据库结构和可用性结论。location 与 read_file_field 一致。"""
+        try:
+            info = service.inspect_sqlite(relative_path, location)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        if not info.is_sqlite:
+            return format_tool_status(
+                ToolStatus.UNSUPPORTED,
+                f"{relative_path}：{info.message}",
+                "这个文件不能当成数据库修改，改用文本或内存路线",
+            )
+        if not info.tables:
+            return format_tool_status(
+                ToolStatus.NEED_OBSERVATION,
+                f"{relative_path} 里没有读到任何表",
+                "确认玩家给的是不是真正的存档文件",
+            )
+        lines = [f"数据库：{relative_path}", "表结构："]
+        for table in info.tables[:12]:
+            numeric = "、".join(
+                f"{item.name}({item.declared_type or '未声明'})"
+                for item in table.editable_columns[:8]
+            ) or "无"
+            text = "、".join(item.name for item in table.text_columns[:8]) or "无"
+            blob = "、".join(item.name for item in table.blob_columns[:5]) or "无"
+            lines.append(f"- {table.name}（{table.row_count} 行）")
+            lines.append(f"    数值字段：{numeric}")
+            lines.append(f"    文本字段：{text}")
+            lines.append(f"    二进制字段：{blob}")
+        if not info.editable:
+            if info.blob_only:
+                reason = "这个数据库只存放二进制存档块，通用工具改不了"
+            else:
+                reason = "这个数据库里没有数值字段，只有键名或文本"
+            return format_tool_status(
+                ToolStatus.UNSUPPORTED,
+                "\n".join(lines),
+                f"{reason}。直接告诉玩家改不了，不要尝试修改 key 或 Name 这类标识字段",
+            )
+        return format_tool_status(
+            ToolStatus.OK,
+            "\n".join(lines),
+            "先用 read_sqlite_field 读出数值字段的当前值和玩家核对；key_column 一般填 rowid",
+        )
+
+    @tool("read_sqlite_field")
+    @budgeted(budget, "read_sqlite_field")
+    def read_sqlite_field(
+        relative_path: str,
+        table: str,
+        column: str,
+        key_value: str,
+        key_column: str = "rowid",
+        value_type: str = "integer",
+        location: str = "install",
+    ) -> str:
+        """读取 SQLite 表里某一行的字段值。key_column 默认 rowid，也可以用真实主键列名；key_value 是那一行的键值。返回当前值。"""
+        try:
+            value = service.read_sqlite_field(
+                relative_path,
+                table,
+                column,
+                key_value,
+                key_column,
+                value_type,
+                location,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"{table}.{column}（{key_column}={key_value}）当前值是 {value}",
+            "让玩家确认这个值和画面上看到的一致，再提出目标值",
+        )
+
+    @tool("preview_sqlite_change")
+    @budgeted(budget, "preview_sqlite_change")
+    def preview_sqlite_change(
+        relative_path: str,
+        table: str,
+        column: str,
+        key_value: str,
+        new_value: str,
+        expected_current: str = "",
+        key_column: str = "rowid",
+        value_type: str = "integer",
+        location: str = "install",
+    ) -> str:
+        """生成 SQLite 修改预览，不写数据库。返回改动前后的差异，供玩家确认。"""
+        try:
+            preview = service.preview_sqlite_change(
+                relative_path,
+                table,
+                column,
+                key_value,
+                new_value,
+                expected_current,
+                key_column,
+                value_type,
+                location,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"{relative_path}\n{preview.diff_text}",
+            "把这次改动告诉玩家，确认后再调用 apply_sqlite_change",
+        )
+
+    @tool("apply_sqlite_change")
+    @budgeted(budget, "apply_sqlite_change")
+    def apply_sqlite_change(
+        relative_path: str,
+        table: str,
+        column: str,
+        key_value: str,
+        new_value: str,
+        expected_current: str,
+        key_column: str = "rowid",
+        value_type: str = "integer",
+        location: str = "install",
+    ) -> str:
+        """备份整个数据库后更新字段并读回核对。expected_current 必须是玩家确认过的当前值，对不上会拒绝写入。返回结果和备份位置。"""
+        try:
+            result = service.apply_sqlite_change(
+                relative_path,
+                table,
+                column,
+                key_value,
+                new_value,
+                expected_current,
+                key_column,
+                value_type,
+                location,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        if not result.success:
+            return format_tool_status(
+                ToolStatus.WRITE_FAILED,
+                result.message,
+                "不要重复提交；先让玩家退出游戏，再确认数据库是否被占用",
+            )
+        return format_tool_status(
+            ToolStatus.OK,
+            result.message,
+            "告诉玩家需要完全退出游戏再重新启动才会生效",
+        )
+
     @tool("read_scan")
     @budgeted(budget, "read_scan")
     def read_scan(session_id: str) -> str:
@@ -689,6 +841,10 @@ def create_game_tools(
         read_file_field,
         preview_file_change,
         apply_file_change,
+        inspect_sqlite,
+        read_sqlite_field,
+        preview_sqlite_change,
+        apply_sqlite_change,
     ]
 
     if diagnostic_service is not None:

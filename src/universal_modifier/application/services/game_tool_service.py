@@ -45,6 +45,10 @@ from universal_modifier.domain.ports.failure import FailureMemoryRepository
 from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
 from universal_modifier.domain.ports.game_identity import GameIdentityProvider
 from universal_modifier.domain.ports.game_support import GameSupportInspector
+from universal_modifier.domain.models.sqlite_target import (
+    SqliteDatabaseInfo,
+    SqliteFieldBinding,
+)
 from universal_modifier.domain.ports.save_locator import SaveLocator
 from universal_modifier.domain.ports.locator import AddressLocatorProvider
 from universal_modifier.domain.ports.memory_access import (
@@ -64,7 +68,9 @@ MAX_BINDING_ADDRESSES = 10
 MAX_SCAN_RESULTS = 200000
 DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
 MAX_POINTER_SCAN_ADDRESSES = 2
-CONFIG_SUFFIXES = frozenset({".json", ".ini", ".cfg", ".conf", ".properties", ".xml"})
+CONFIG_SUFFIXES = frozenset(
+    {".json", ".ini", ".cfg", ".conf", ".properties", ".xml", ".db", ".sqlite", ".sqlite3"}
+)
 MAX_CONFIG_SCAN_ENTRIES = 4000
 MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024
 SKIPPED_DIRECTORIES = frozenset(
@@ -492,6 +498,135 @@ class GameToolService:
             self._parse_scalar(expected_current, binding.value_type),
             WriteChannel.AI_TOOL,
         )
+
+    def inspect_sqlite(
+        self,
+        relative_path: str,
+        location: str = ROOT_INSTALL,
+    ) -> SqliteDatabaseInfo:
+        """只读探测 SQLite 存档结构，返回探测结果。"""
+        return self._require_files().inspect_sqlite(relative_path, location)
+
+    def read_sqlite_field(
+        self,
+        relative_path: str,
+        table: str,
+        column: str,
+        key_value: str,
+        key_column: str = "rowid",
+        value_type: str = "integer",
+        location: str = ROOT_INSTALL,
+    ) -> ModifierScalar:
+        """读取 SQLite 表字段当前值，返回数值。"""
+        binding = self._sqlite_binding(
+            relative_path,
+            table,
+            column,
+            key_value,
+            key_column,
+            value_type,
+            location,
+        )
+        return self._require_files().read_sqlite_field(binding)
+
+    def preview_sqlite_change(
+        self,
+        relative_path: str,
+        table: str,
+        column: str,
+        key_value: str,
+        new_value: str,
+        expected_current: str = "",
+        key_column: str = "rowid",
+        value_type: str = "integer",
+        location: str = ROOT_INSTALL,
+    ) -> FileChangePreview:
+        """生成 SQLite 修改预览，不写库，返回预览内容。"""
+        binding = self._sqlite_binding(
+            relative_path,
+            table,
+            column,
+            key_value,
+            key_column,
+            value_type,
+            location,
+        )
+        expected = (
+            self._parse_scalar(expected_current, binding.value_type)
+            if expected_current.strip()
+            else None
+        )
+        return self._require_files().preview_sqlite_change(
+            binding,
+            self._parse_scalar(new_value, binding.value_type),
+            expected,
+        )
+
+    def apply_sqlite_change(
+        self,
+        relative_path: str,
+        table: str,
+        column: str,
+        key_value: str,
+        new_value: str,
+        expected_current: str,
+        key_column: str = "rowid",
+        value_type: str = "integer",
+        location: str = ROOT_INSTALL,
+    ) -> FileChangeResult:
+        """核对当前值后备份整库并更新字段，返回修改结果。"""
+        binding = self._sqlite_binding(
+            relative_path,
+            table,
+            column,
+            key_value,
+            key_column,
+            value_type,
+            location,
+        )
+        if not expected_current.strip():
+            raise ToolError(
+                ToolStatus.NEED_OBSERVATION,
+                "缺少数据库里的当前值，无法确认改的是同一行同一个字段",
+                "请先让玩家确认这个数值现在是多少，再提交修改",
+            )
+        return self._require_files().apply_sqlite_change(
+            binding,
+            self._parse_scalar(new_value, binding.value_type),
+            self._parse_scalar(expected_current, binding.value_type),
+            WriteChannel.AI_TOOL,
+        )
+
+    def _sqlite_binding(
+        self,
+        relative_path: str,
+        table: str,
+        column: str,
+        key_value: str,
+        key_column: str,
+        value_type: str,
+        location: str,
+    ) -> SqliteFieldBinding:
+        """把工具参数转换为 SQLite 字段绑定，参数非法时抛出异常。"""
+        try:
+            parsed_type = ModifierValueType(value_type.strip().casefold())
+        except ValueError:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "字段类型只支持 integer、float、boolean、string",
+                "请按数据库里实际的数值类型传参",
+            ) from None
+        binding = SqliteFieldBinding(
+            relative_path=relative_path,
+            table=table.strip(),
+            column=column.strip(),
+            value_type=parsed_type,
+            key_column=key_column.strip() or "rowid",
+            key_value=str(key_value).strip(),
+            root=location.strip().casefold() or ROOT_INSTALL,
+        )
+        binding.validate()
+        return binding
 
     def _require_files(self) -> FileModifierService:
         """要求文件后端可用，返回服务，未配置时抛出异常。"""

@@ -56,6 +56,9 @@ class FileFieldBinding:
             raise ValueError("文件路径必须是所在目录内的相对路径")
         if self.root != ROOT_INSTALL and self.root not in ROOT_KIND_NAMES:
             raise ValueError(f"不支持的存档位置类别：{self.root}")
+
+
+
         if not self.selector:
             raise ValueError("必须指定要修改的字段位置")
         if self.format is FileFormat.INI and len(self.selector) > 2:
