@@ -8,6 +8,8 @@ It scans a running process, builds a declarative modifier, previews the change, 
 it back, and verifies that it can relocate the same value after a game restart.
 No injection, no code hooks, no anti-cheat bypass.
 
+> 项目进展、踩过的坑和验证状态，见 [`成功报告.md`](成功报告.md)。
+
 ---
 
 ## 先读这个：能力边界
