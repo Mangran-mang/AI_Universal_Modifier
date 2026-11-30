@@ -1,18 +1,26 @@
 """把进程或文件夹选择转换为统一游戏工作区。"""
 
+from collections.abc import Callable
 from pathlib import Path
 
 from universal_modifier.domain.models.game_process import GameProcess
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.game_selection import ProcessExplorer
 
+ExecutableFinder = Callable[[Path], "Path | None"]
+
 
 class GameSelectionService:
     """向界面隐藏操作系统进程读取和工作区创建细节。"""
 
-    def __init__(self, explorer: ProcessExplorer) -> None:
-        """注入进程浏览器，初始化选择服务并返回空。"""
+    def __init__(
+        self,
+        explorer: ProcessExplorer,
+        executable_finder: ExecutableFinder | None = None,
+    ) -> None:
+        """注入进程浏览器和可选主程序探测器，初始化选择服务并返回空。"""
         self._explorer = explorer
+        self._executable_finder = executable_finder
 
     def list_processes(self) -> list[GameProcess]:
         """读取运行进程，并返回可按名称选择的进程列表。"""
@@ -38,6 +46,15 @@ class GameSelectionService:
             raise ValueError("所选位置不是有效的游戏文件夹")
         return GameWorkspace(
             name=game_directory.name,
-            executable_path=None,
+            executable_path=self._detect_executable(game_directory),
             directory=game_directory,
         )
+
+    def _detect_executable(self, directory: Path) -> Path | None:
+        """尝试识别目录里的主程序，未配置探测器或识别失败时返回空值。"""
+        if self._executable_finder is None:
+            return None
+        try:
+            return self._executable_finder(directory)
+        except OSError:
+            return None

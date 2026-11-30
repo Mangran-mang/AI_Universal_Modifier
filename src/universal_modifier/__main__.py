@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from universal_modifier.application.services.game_selection_service import GameSelectionService
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
 from universal_modifier.infrastructure.config.api_key_store import ApiKeyStore, KeyringApiKeyStore
+from universal_modifier.infrastructure.game.locator.main_executable import find_main_executable
 from universal_modifier.infrastructure.config.paths import data_directory
 from universal_modifier.infrastructure.config.model_settings import (
     MODEL_PRESETS,
@@ -80,7 +81,10 @@ def main() -> int:
     settings = ensure_model_settings(store, api_key_store)
     if settings is None:
         return 0
-    selection_service = GameSelectionService(PsutilProcessExplorer())
+    selection_service = GameSelectionService(
+        PsutilProcessExplorer(),
+        find_main_executable,
+    )
     session_archive = GameSessionArchiveService(
         JsonSessionArchiveRepository(data_root)
     )

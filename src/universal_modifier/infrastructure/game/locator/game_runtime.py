@@ -13,11 +13,22 @@ from universal_modifier.infrastructure.game.locator.game_identity_inspector impo
     GameIdentityInspector,
     detect_engine_from_directory,
 )
+from universal_modifier.infrastructure.game.locator.main_executable import (
+    is_helper_executable,
+)
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 IMAGE_FILE_MACHINE_I386 = 0x014C
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_MACHINE_ARM64 = 0xAA64
+
+
+def _safe_name(process: psutil.Process) -> str:
+    """读取进程名，读取失败时返回空文本。"""
+    try:
+        return process.name()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return ""
 
 
 def is_executable_in_directory(executable: Path | None, directory: Path) -> bool:
@@ -111,7 +122,26 @@ class PsutilGameRuntime:
                 engine="未知",
             )
 
-        process = min(candidates, key=lambda item: self._candidate_rank(item, workspace))
+        main_candidates = [
+            item for item in candidates if not is_helper_executable(_safe_name(item))
+        ]
+        if not main_candidates:
+            return GameRuntimeStatus(
+                running=False,
+                process_id=None,
+                process_name="",
+                executable_path=None,
+                message=(
+                    "只找到崩溃上报或运行辅助进程，没有找到游戏本体。"
+                    "请确认游戏窗口已经打开；如果确实开着，请改用“选择进程”直接指定游戏主程序"
+                ),
+                engine="未知",
+            )
+
+        process = min(
+            main_candidates,
+            key=lambda item: self._candidate_rank(item, workspace),
+        )
         try:
             executable = Path(process.exe()) if process.exe() else None
             if not is_executable_in_directory(executable, workspace.directory):
