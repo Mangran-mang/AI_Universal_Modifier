@@ -1,0 +1,75 @@
+"""聊天工作线程流式缓冲的单元测试。"""
+
+import threading
+import unittest
+
+from universal_modifier.ui.desktop.workers import AgentChatWorker
+
+
+def make_worker() -> AgentChatWorker:
+    """构造一个只用于缓冲测试的工作线程，返回实例。"""
+    return AgentChatWorker(
+        session=None,
+        user_input="",
+        settings=None,
+        api_key="",
+        async_runner=None,
+    )
+
+
+class AgentChatWorkerBufferTest(unittest.TestCase):
+    """验证流式文本不经过 Qt 信号，而是靠加锁缓冲传递。"""
+
+    def test_collects_tokens_in_order(self) -> None:
+        """检查单线程追加后能按顺序取回，并返回空。"""
+        worker = make_worker()
+        worker.collect_token("金币")
+        worker.collect_token("正在")
+        worker.collect_token("定位")
+        self.assertEqual(worker.drain_tokens(), "金币正在定位")
+
+    def test_drain_clears_buffer(self) -> None:
+        """检查取走后缓冲被清空，并返回空。"""
+        worker = make_worker()
+        worker.collect_token("abc")
+        self.assertEqual(worker.drain_tokens(), "abc")
+        self.assertEqual(worker.drain_tokens(), "")
+
+    def test_ignores_empty_text(self) -> None:
+        """检查空片段不会被缓存，并返回空。"""
+        worker = make_worker()
+        worker.collect_token("")
+        self.assertEqual(worker.drain_tokens(), "")
+
+    def test_collects_tokens_from_many_threads(self) -> None:
+        """检查多线程并发追加不会丢片段，并返回空。"""
+        worker = make_worker()
+        total = 0
+
+        def produce(prefix: str) -> None:
+            nonlocal total
+            for index in range(250):
+                worker.collect_token(f"{prefix}{index};")
+                total += 1
+
+        threads = [
+            threading.Thread(target=produce, args=(prefix,))
+            for prefix in ("a", "b", "c", "d")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        text = worker.drain_tokens()
+        self.assertEqual(total, 1000)
+        self.assertEqual(text.count(";"), 1000)
+
+    def test_no_signal_is_exposed(self) -> None:
+        """确认工作线程不再暴露 token 信号，避免跨线程 Qt 调用。"""
+        worker = make_worker()
+        self.assertFalse(hasattr(worker, "token"))
+
+
+if __name__ == "__main__":
+    unittest.main()

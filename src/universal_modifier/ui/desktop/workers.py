@@ -1,5 +1,7 @@
 """把异步 AI 和游戏写入操作放到后台线程。"""
 
+import threading
+
 from PySide6.QtCore import QThread, Signal
 
 from universal_modifier.application.services.game_tool_service import GameToolService
@@ -36,9 +38,12 @@ def friendly_apply_error(error: Exception) -> str:
 
 
 class AgentChatWorker(QThread):
-    """在后台执行一次 Agent 对话，避免阻塞界面。"""
+    """在后台执行一次 Agent 对话，避免阻塞界面。
 
-    token = Signal(str)
+    流式文本不经过 Qt 信号，而是写进加锁缓冲，由界面线程定时取走。
+    这样异步线程完全不会接触任何 Qt 对象，避免跨线程调用引发的原生崩溃。
+    """
+
     completed = Signal(object)
     failed = Signal(str)
 
@@ -58,6 +63,8 @@ class AgentChatWorker(QThread):
         self._settings = settings
         self._api_key = api_key
         self._async_runner = async_runner
+        self._token_lock = threading.Lock()
+        self._token_buffer: list[str] = []
 
     def run(self) -> None:
         """在共享事件循环执行 Agent 调用并发送结果，结束后返回空。"""
@@ -67,13 +74,29 @@ class AgentChatWorker(QThread):
                     self._user_input,
                     self._settings,
                     self._api_key,
-                    on_token=self.token.emit,
+                    on_token=self.collect_token,
                 )
             )
         except Exception as error:
             self.failed.emit(friendly_agent_error(error))
             return
         self.completed.emit(result)
+
+    def collect_token(self, text: str) -> None:
+        """在任意线程里缓存一个流式片段，完成后返回空。"""
+        if not text:
+            return
+        with self._token_lock:
+            self._token_buffer.append(text)
+
+    def drain_tokens(self) -> str:
+        """取走并清空缓存的流式片段，返回拼接后的文本。"""
+        with self._token_lock:
+            if not self._token_buffer:
+                return ""
+            text = "".join(self._token_buffer)
+            self._token_buffer.clear()
+        return text
 
 
 class ModifierApplyWorker(QThread):

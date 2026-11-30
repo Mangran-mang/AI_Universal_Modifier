@@ -3,7 +3,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDialog,
@@ -60,6 +60,10 @@ from universal_modifier.ui.desktop.workers import (
 )
 
 
+# 界面侧取用流式文本的间隔：足够跟手，又不会让每个 token 都触发一次重排。
+TOKEN_DRAIN_INTERVAL_MS = 40
+
+
 class MainWindow(QMainWindow):
     """左侧选择游戏，中部和右侧展示该游戏自己的独立会话。"""
 
@@ -101,6 +105,9 @@ class MainWindow(QMainWindow):
         self._validation_worker: ModifierValidationWorker | None = None
         self._validation_page: GameSessionPage | None = None
         self._async_runner = AsyncTaskRunner()
+        self._token_drain_timer = QTimer(self)
+        self._token_drain_timer.setInterval(TOKEN_DRAIN_INTERVAL_MS)
+        self._token_drain_timer.timeout.connect(self.drain_agent_tokens)
         self.setWindowTitle("AI universal_modifier")
         self.resize(1420, 860)
         self.setMinimumSize(1160, 720)
@@ -447,12 +454,18 @@ class MainWindow(QMainWindow):
             async_runner=self._async_runner,
             parent=self,
         )
-        worker.token.connect(self.append_agent_token)
-        worker.completed.connect(self.finish_agent_turn)
-        worker.failed.connect(self.fail_agent_turn)
+        worker.completed.connect(
+            self.finish_agent_turn,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.failed.connect(
+            self.fail_agent_turn,
+            Qt.ConnectionType.QueuedConnection,
+        )
         worker.finished.connect(worker.deleteLater)
         self._agent_worker = worker
         self._agent_page = page
+        self._start_token_drain()
         worker.start()
 
     def handle_new_run(self, page: GameSessionPage) -> None:
@@ -509,14 +522,29 @@ class MainWindow(QMainWindow):
         """判断会话页面底层控件是否仍然存在，返回布尔值。"""
         return page is not None and isValid(page)
 
-    def append_agent_token(self, text: str) -> None:
-        """把后台流式文本追加到当前游戏气泡，完成后返回空。"""
+    def _start_token_drain(self) -> None:
+        """启动界面侧的流式文本取用定时器，完成后返回空。"""
+        self._token_drain_timer.start()
+
+    def _stop_token_drain(self) -> None:
+        """停止流式文本取用定时器并清空残留，完成后返回空。"""
+        self._token_drain_timer.stop()
+
+    def drain_agent_tokens(self) -> None:
+        """从后台工作线程取走缓存的流式文本并显示，完成后返回空。"""
+        worker = self._agent_worker
+        if worker is None:
+            self._token_drain_timer.stop()
+            return
+        text = worker.drain_tokens()
         page = self._agent_page
-        if self._page_is_alive(page):
+        if text and self._page_is_alive(page):
             page.chat_panel.append_stream(text)
 
     def finish_agent_turn(self, result: AgentTurnResult) -> None:
         """结束流式回复并显示生成结果，完成后返回空。"""
+        self.drain_agent_tokens()
+        self._stop_token_drain()
         page = self._agent_page if self._page_is_alive(self._agent_page) else None
         if page is not None:
             page.chat_panel.finish_stream(result.reply)
@@ -538,6 +566,8 @@ class MainWindow(QMainWindow):
 
     def fail_agent_turn(self, message: str) -> None:
         """结束流式回复、显示失败原因并恢复输入，完成后返回空。"""
+        self.drain_agent_tokens()
+        self._stop_token_drain()
         page = self._agent_page if self._page_is_alive(self._agent_page) else None
         if page is not None:
             page.chat_panel.cancel_stream()
@@ -625,8 +655,14 @@ class MainWindow(QMainWindow):
             async_runner=self._async_runner,
             parent=self,
         )
-        worker.completed.connect(self.finish_persistent_validation)
-        worker.failed.connect(self.fail_persistent_validation)
+        worker.completed.connect(
+            self.finish_persistent_validation,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.failed.connect(
+            self.fail_persistent_validation,
+            Qt.ConnectionType.QueuedConnection,
+        )
         worker.finished.connect(worker.deleteLater)
         self._validation_worker = worker
         self._validation_page = page
@@ -742,8 +778,14 @@ class MainWindow(QMainWindow):
             async_runner=self._async_runner,
             parent=self,
         )
-        worker.completed.connect(self.finish_modifier_apply)
-        worker.failed.connect(self.fail_modifier_apply)
+        worker.completed.connect(
+            self.finish_modifier_apply,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.failed.connect(
+            self.fail_modifier_apply,
+            Qt.ConnectionType.QueuedConnection,
+        )
         worker.finished.connect(worker.deleteLater)
         self._apply_worker = worker
         self._apply_page = page
@@ -778,6 +820,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """保存全部会话并等待后台线程结束，完成后返回空。"""
+        self._stop_token_drain()
         active_page = self.current_session
         for _workspace, page in self._sessions_by_workspace_id.values():
             if page is not active_page:
