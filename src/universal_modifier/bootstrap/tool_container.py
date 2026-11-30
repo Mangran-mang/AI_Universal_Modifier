@@ -24,6 +24,7 @@ from universal_modifier.infrastructure.persistence.experiences.experience_pack_s
 from universal_modifier.infrastructure.persistence.experiences.experience_repository import JsonlExperienceRepository
 from universal_modifier.infrastructure.agent.tools.game_tools import create_game_tools
 from universal_modifier.infrastructure.game.diagnostics.game_support import DirectoryGameSupportInspector
+from universal_modifier.infrastructure.game.diagnostics.save_locator import UserDataSaveLocator
 from universal_modifier.infrastructure.game.diagnostics.readonly_commands import ReadOnlyDiagnosticRunner
 from universal_modifier.infrastructure.game.memory.memory_engine import MemoryModificationEngine
 from universal_modifier.infrastructure.game.memory.windows_memory import WindowsProcessMemory
@@ -98,6 +99,8 @@ def build_game_toolkit(
         locators=locators,
         files=files,
         support=DirectoryGameSupportInspector(),
+        saves=UserDataSaveLocator(),
+        identity=GameIdentityInspector(),
     )
     budget = ToolBudget()
     return GameToolkit(

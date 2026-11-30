@@ -14,6 +14,7 @@ from universal_modifier.application.services.game_tool_service import GameToolSe
 from universal_modifier.application.services.tool_budget import ToolBudget
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodScope
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
+from universal_modifier.domain.models.game_profile import ModificationRoute
 from universal_modifier.domain.models.game_support import SupportVerdict
 from universal_modifier.domain.models.memory_scan import MAX_REFINEMENT_CANDIDATES, ScanSession
 from universal_modifier.domain.models.modifier import ModifierDefinition, ModifierScalar
@@ -252,6 +253,71 @@ def create_game_tools(
             ToolStatus.OK,
             detail,
             "按单机流程继续：先确认玩家想改什么，以及画面上当前显示的数值",
+        )
+
+    @tool("inspect_game")
+    @budgeted(budget, "inspect_game")
+    def inspect_game() -> str:
+        """侦察当前游戏：引擎类型、支持范围、可能的存档位置和安装目录里的可编辑文件。新任务开始时在 check_game_support 之后调用一次。返回游戏画像。"""
+        try:
+            profile = service.game_profile()
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        lines = [
+            f"游戏：{profile.name}",
+            f"引擎：{profile.engine}",
+            f"主程序：{profile.executable_name or '未知'}",
+            f"支持结论：{profile.support.summary}",
+            f"有内置语义适配器：{'是' if profile.adapter_available else '否'}",
+        ]
+        if profile.save_candidates:
+            lines.append("可能的存档位置：")
+            for item in profile.save_candidates:
+                editable = "、".join(item.editable_files[:3]) or "没有可直接编辑的文件"
+                lines.append(
+                    f"- {item.label}：{item.path}（{item.file_count} 个文件；{editable}）"
+                )
+        else:
+            lines.append("可能的存档位置：没有找到")
+        if profile.install_config_files:
+            lines.append(
+                "安装目录里可编辑的文件："
+                + "、".join(profile.install_config_files[:5])
+            )
+        return format_tool_status(
+            ToolStatus.OK,
+            "\n".join(lines),
+            "接下来调用 plan_route 获取推荐路线，再按路线动手",
+        )
+
+    @tool("plan_route")
+    @budgeted(budget, "plan_route")
+    def plan_route() -> str:
+        """按游戏画像给出推荐的修改路线、理由和需要依次执行的步骤。返回路线名称、把握程度和步骤。"""
+        try:
+            plan = service.route_plan()
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        lines = [
+            f"推荐路线：{plan.label}",
+            f"把握程度：{plan.confidence}",
+            "理由：",
+        ]
+        lines.extend(f"- {item}" for item in plan.reasons)
+        lines.append("步骤：")
+        lines.extend(
+            f"{index}. {item}" for index, item in enumerate(plan.steps, start=1)
+        )
+        if plan.warnings:
+            lines.append("风险提示：")
+            lines.extend(f"- {item}" for item in plan.warnings)
+        refused = plan.route is ModificationRoute.REFUSED
+        return format_tool_status(
+            ToolStatus.UNSUPPORTED if refused else ToolStatus.OK,
+            "\n".join(lines),
+            "直接告诉玩家这款游戏不支持修改，不要扫描"
+            if refused
+            else "严格按上面的步骤执行，不要跳过核对",
         )
 
     @tool("recall_modification_lessons")
@@ -569,6 +635,8 @@ def create_game_tools(
     tools: list[BaseTool] = [
         get_game_status,
         check_game_support,
+        inspect_game,
+        plan_route,
         recall_modification_lessons,
         remember_modification_lesson,
         scan_game_value,

@@ -7,9 +7,12 @@ from typing import Mapping
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
 )
+from universal_modifier.application.services.route_planner import plan_route
 from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
 from universal_modifier.domain.models.file_target import FileFieldBinding, FileFormat
+from universal_modifier.domain.models.game_identity import GameIdentity
+from universal_modifier.domain.models.game_profile import GameProfile, RoutePlan
 from universal_modifier.domain.models.game_support import (
     GameSupportReport,
     SupportVerdict,
@@ -34,7 +37,9 @@ from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.experience import ExperienceRepository
 from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
+from universal_modifier.domain.ports.game_identity import GameIdentityProvider
 from universal_modifier.domain.ports.game_support import GameSupportInspector
+from universal_modifier.domain.ports.save_locator import SaveLocator
 from universal_modifier.domain.ports.locator import AddressLocatorProvider
 from universal_modifier.domain.ports.memory_access import (
     GameRuntimeProbe,
@@ -101,6 +106,8 @@ class GameToolService:
         locators: AddressLocatorProvider | None = None,
         files: FileModifierService | None = None,
         support: GameSupportInspector | None = None,
+        saves: SaveLocator | None = None,
+        identity: GameIdentityProvider | None = None,
     ) -> None:
         """注入游戏、运行时、内存、经验库和可选后端，初始化后返回空。"""
         self.workspace = workspace
@@ -113,7 +120,11 @@ class GameToolService:
         self._locators = locators
         self._files = files
         self._support = support
+        self._saves = saves
+        self._identity = identity
         self._support_report: GameSupportReport | None = None
+        self._profile: GameProfile | None = None
+        self._route_plan: RoutePlan | None = None
 
     def game_support(self) -> GameSupportReport:
         """判断当前游戏是否属于支持范围，返回可行性结论。"""
@@ -122,6 +133,56 @@ class GameToolService:
         if self._support_report is None:
             self._support_report = self._support.inspect(self.workspace.directory)
         return self._support_report
+
+    def game_profile(self) -> GameProfile:
+        """汇总引擎、支持范围、存档和配置文件，返回游戏画像。"""
+        if self._profile is not None:
+            return self._profile
+        identity = (
+            self._identity.inspect(self.workspace)
+            if self._identity is not None
+            else None
+        )
+        config_files: tuple[str, ...] = ()
+        if self._files is not None:
+            try:
+                config_files = tuple(
+                    path for path, _size in self.list_config_files(limit=20)
+                )
+            except (ValueError, RuntimeError, OSError):
+                config_files = ()
+        saves = self._saves.find(self.workspace) if self._saves is not None else ()
+        self._profile = GameProfile(
+            name=self.workspace.name,
+            engine=identity.engine if identity is not None else "未知",
+            executable_name=identity.executable_name if identity is not None else "",
+            executable_sha256=(
+                identity.executable_sha256 if identity is not None else ""
+            ),
+            support=self.game_support(),
+            save_candidates=tuple(saves),
+            install_config_files=config_files,
+            adapter_available=self._adapter_available(identity),
+        )
+        return self._profile
+
+    def route_plan(self) -> RoutePlan:
+        """根据游戏画像给出推荐路线，返回计划。"""
+        if self._route_plan is None:
+            self._route_plan = plan_route(self.game_profile())
+        return self._route_plan
+
+    def _adapter_available(self, identity: GameIdentity | None) -> bool:
+        """判断当前游戏是否有内置语义适配器，返回布尔值。"""
+        if identity is None or not identity.executable_name or self._locators is None:
+            return False
+        reader = getattr(self._locators, "game_adapter_note", None)
+        if not callable(reader):
+            return False
+        try:
+            return bool(reader(identity.executable_name, identity.executable_sha256))
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def game_status(self) -> GameRuntimeStatus:
         """检查当前游戏进程，并返回运行状态。"""
