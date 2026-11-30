@@ -131,31 +131,34 @@ class MemoryModificationEngine:
         modifier: ModifierDefinition,
         values: Mapping[str, ModifierScalar],
         channel: WriteChannel = WriteChannel.LOCAL_UI,
+        record_audit: bool = True,
     ) -> ModificationResult:
-        """写入全部目标并读回，同时把这次写入记入审计日志。"""
+        """写入全部目标并读回，按需把这次写入记入审计日志。"""
         started = time.perf_counter()
         try:
             result = await self._apply_checked(workspace, modifier, values)
         except Exception as error:
+            if record_audit:
+                self._record_audit(
+                    workspace,
+                    modifier,
+                    values,
+                    channel,
+                    started,
+                    False,
+                    f"{type(error).__name__}: {error}",
+                )
+            raise
+        if record_audit:
             self._record_audit(
                 workspace,
                 modifier,
                 values,
                 channel,
                 started,
-                False,
-                f"{type(error).__name__}: {error}",
+                result.success,
+                result.message,
             )
-            raise
-        self._record_audit(
-            workspace,
-            modifier,
-            values,
-            channel,
-            started,
-            result.success,
-            result.message,
-        )
         return result
 
     def _record_audit(

@@ -766,8 +766,13 @@ class GameToolService:
         values: Mapping[str, ModifierScalar],
         intent: str = "",
         success_reason: str = "",
+        quiet: bool = False,
     ) -> ModificationResult:
-        """应用用户数值并在成功后记录经验，返回实际修改结果。"""
+        """应用用户数值并在成功后记录经验，返回实际修改结果。
+
+        quiet 用于「锁定数值」的周期重写：不写审计、不记经验，
+        避免每秒数条记录把日志和经验库刷满。
+        """
         definition = self._modifiers.get(modifier_id)
         if definition is None:
             raise ValueError("找不到这个修改器")
@@ -779,8 +784,9 @@ class GameToolService:
             definition,
             values,
             WriteChannel.AI_TOOL,
+            record_audit=not quiet,
         )
-        if result.success:
+        if result.success and not quiet:
             try:
                 self._record_success(definition, intent, success_reason, result)
             except (OSError, RuntimeError) as error:

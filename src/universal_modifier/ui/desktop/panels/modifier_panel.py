@@ -60,6 +60,7 @@ class ModifierPanel(QFrame):
 
     apply_requested = Signal(dict)
     validation_requested = Signal()
+    lock_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """构建修改器的三种显示状态，初始化后返回空。"""
@@ -168,7 +169,33 @@ class ModifierPanel(QFrame):
         self.apply_button.setObjectName("PrimaryButton")
         self.apply_button.clicked.connect(self.emit_values)
         layout.addWidget(self.apply_button)
+
+        self.lock_button = QPushButton("锁定这些数值")
+        self.lock_button.setObjectName("SmallButton")
+        self.lock_button.setCheckable(True)
+        self.lock_button.setToolTip(
+            "游戏把数值改回去时自动重写，适合每次刷新都会重置的游戏"
+        )
+        self.lock_button.toggled.connect(self._on_lock_toggled)
+        layout.addWidget(self.lock_button)
         return page
+
+    def _on_lock_toggled(self, checked: bool) -> None:
+        """切换锁定时更新按钮文案并通知界面，完成后返回空。"""
+        self.lock_button.setText(
+            "🔒 锁定中，正在持续保持" if checked else "锁定这些数值"
+        )
+        self.lock_changed.emit(checked)
+
+    @property
+    def is_locked(self) -> bool:
+        """返回当前是否处于锁定状态。"""
+        return self.lock_button.isChecked()
+
+    def unlock(self) -> None:
+        """取消锁定，未锁定时返回空。"""
+        if self.lock_button.isChecked():
+            self.lock_button.setChecked(False)
 
     def show_empty(self) -> None:
         """清空旧表单并切换到空状态，更新完成后返回空。"""
@@ -331,6 +358,7 @@ class ModifierPanel(QFrame):
             else ("正在应用……" if busy else "一键应用全部修改")
         )
         self.validate_button.setEnabled(not busy and not expired)
+        self.lock_button.setEnabled(not expired)
         for button in self.field_buttons.values():
             button.setEnabled(not busy and not expired)
         if message:

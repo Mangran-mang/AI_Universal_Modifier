@@ -54,6 +54,7 @@ class ModificationEngine(Protocol):
         modifier: ModifierDefinition,
         values: Mapping[str, ModifierScalar],
         channel: WriteChannel = WriteChannel.LOCAL_UI,
+        record_audit: bool = True,
     ) -> ModificationResult:
         """应用已经校验的修改值，并返回修改结果。"""
         ...

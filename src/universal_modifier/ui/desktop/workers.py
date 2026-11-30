@@ -112,6 +112,7 @@ class ModifierApplyWorker(QThread):
         values: dict[str, ModifierScalar],
         intent: str,
         async_runner: AsyncTaskRunner,
+        quiet: bool = False,
         parent=None,
     ) -> None:
         """保存修改器、输入值和共享异步循环，初始化线程后返回空。"""
@@ -121,6 +122,7 @@ class ModifierApplyWorker(QThread):
         self._values = values
         self._intent = intent
         self._async_runner = async_runner
+        self._quiet = quiet
 
     def run(self) -> None:
         """在共享事件循环执行内存写入并发送结果，结束后返回空。"""
@@ -130,7 +132,10 @@ class ModifierApplyWorker(QThread):
                     self._modifier_id,
                     self._values,
                     intent=self._intent,
-                    success_reason="用户从右侧修改器输入数值，写入后读回验证",
+                    success_reason=(
+                        "" if self._quiet else "用户从右侧修改器输入数值，写入后读回验证"
+                    ),
+                    quiet=self._quiet,
                 )
             )
         except Exception as error:

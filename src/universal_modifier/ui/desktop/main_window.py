@@ -62,6 +62,8 @@ from universal_modifier.ui.desktop.workers import (
 
 # 界面侧取用流式文本的间隔：足够跟手，又不会让每个 token 都触发一次重排。
 TOKEN_DRAIN_INTERVAL_MS = 40
+# 锁定数值的重写间隔：够快能压住游戏重置，又不会把 CPU 打满。
+LOCK_REPEAT_INTERVAL_MS = 500
 
 
 class MainWindow(QMainWindow):
@@ -109,6 +111,10 @@ class MainWindow(QMainWindow):
         self._token_drain_timer = QTimer(self)
         self._token_drain_timer.setInterval(TOKEN_DRAIN_INTERVAL_MS)
         self._token_drain_timer.timeout.connect(self.drain_agent_tokens)
+        self._apply_quiet = False
+        self._lock_timer = QTimer(self)
+        self._lock_timer.setInterval(LOCK_REPEAT_INTERVAL_MS)
+        self._lock_timer.timeout.connect(self.apply_locked_values)
         self.setWindowTitle("AI universal_modifier")
         self.resize(1420, 860)
         self.setMinimumSize(1160, 720)
@@ -282,6 +288,7 @@ class MainWindow(QMainWindow):
         page.chat_panel.reset_memory_requested.connect(lambda: self.reset_conversation_memory(page))
         page.modifier_panel.apply_requested.connect(self.apply_modifier_values)
         page.modifier_panel.validation_requested.connect(self.validate_persistent_modifier)
+        page.modifier_panel.lock_changed.connect(self.handle_lock_changed)
         page.new_run_requested.connect(self.handle_new_run)
         self._sessions[self.session_key(workspace)] = (workspace, page)
         self._sessions_by_workspace_id[workspace.id] = (workspace, page)
@@ -790,7 +797,11 @@ class MainWindow(QMainWindow):
         self._validation_page = None
         self._validation_worker = None
 
-    def apply_modifier_values(self, values: dict[str, ModifierScalar]) -> None:
+    def apply_modifier_values(
+        self,
+        values: dict[str, ModifierScalar],
+        quiet: bool = False,
+    ) -> None:
         """在后台把右侧数值真正写入游戏，更新完成后返回空。"""
         page = self.current_session
         workspace = self.current_workspace
@@ -798,13 +809,16 @@ class MainWindow(QMainWindow):
             return
         definition = page.modifier_panel.current_definition
         if definition is None:
-            page.modifier_panel.set_apply_busy(False, "没有可应用的修改器")
+            if not quiet:
+                page.modifier_panel.set_apply_busy(False, "没有可应用的修改器")
             return
         if self._apply_worker is not None and self._apply_worker.isRunning():
-            page.modifier_panel.set_apply_busy(False, "上一次修改仍在执行，请稍等")
+            if not quiet:
+                page.modifier_panel.set_apply_busy(False, "上一次修改仍在执行，请稍等")
             return
         if self._validation_worker is not None and self._validation_worker.isRunning():
-            page.modifier_panel.set_apply_busy(False, "正在验证修改器，请稍等")
+            if not quiet:
+                page.modifier_panel.set_apply_busy(False, "正在验证修改器，请稍等")
             return
 
         agent_session = self._agent_sessions.get(workspace.id)
@@ -819,13 +833,16 @@ class MainWindow(QMainWindow):
         labels = "、".join(
             field.label for field in definition.fields if field.key in values
         )
-        page.modifier_panel.set_apply_busy(True, "正在写入游戏并读回验证……")
+        if not quiet:
+            page.modifier_panel.set_apply_busy(True, "正在写入游戏并读回验证……")
+        self._apply_quiet = quiet
         worker = ModifierApplyWorker(
             service=agent_session.toolkit.service,
             modifier_id=definition.id,
             values=values,
             intent=f"修改 {labels or definition.name}",
             async_runner=self._async_runner,
+            quiet=quiet,
             parent=self,
         )
         worker.completed.connect(
@@ -844,6 +861,21 @@ class MainWindow(QMainWindow):
     def finish_modifier_apply(self, result: ModificationResult) -> None:
         """显示实际写入结果并恢复修改器按钮，完成后返回空。"""
         page = self._apply_page
+        quiet = self._apply_quiet
+        self._apply_quiet = False
+        if quiet:
+            if not result.success and page is not None:
+                page.modifier_panel.unlock()
+                page.modifier_panel.set_apply_busy(False, result.message)
+                page.chat_panel.add_message(
+                    f"锁定写入没有成功，已经自动取消锁定：{result.message}",
+                    is_user=False,
+                )
+                self.status_label.setText("锁定写入失败")
+                self.save_session_page(page)
+            self._apply_page = None
+            self._apply_worker = None
+            return
         if page is not None:
             page.modifier_panel.set_apply_busy(False, result.message)
             page.chat_panel.add_message(
@@ -859,6 +891,21 @@ class MainWindow(QMainWindow):
     def fail_modifier_apply(self, message: str) -> None:
         """显示写入失败原因并恢复按钮，完成后返回空。"""
         page = self._apply_page
+        quiet = self._apply_quiet
+        self._apply_quiet = False
+        if quiet:
+            if page is not None:
+                page.modifier_panel.unlock()
+                page.modifier_panel.set_apply_busy(False, message)
+                page.chat_panel.add_message(
+                    f"锁定写入没有成功，已经自动取消锁定：{message}",
+                    is_user=False,
+                )
+                self.save_session_page(page)
+            self.status_label.setText("锁定写入失败")
+            self._apply_page = None
+            self._apply_worker = None
+            return
         if page is not None:
             page.modifier_panel.set_apply_busy(False, message)
             page.chat_panel.add_message(message, is_user=False)
@@ -868,9 +915,40 @@ class MainWindow(QMainWindow):
         self._apply_page = None
         self._apply_worker = None
 
+    def handle_lock_changed(self, checked: bool) -> None:
+        """按锁定开关启动或停止周期重写，完成后返回空。"""
+        if checked:
+            self._lock_timer.start()
+            self.status_label.setText("已锁定，游戏把数值改回去时会自动重写")
+            return
+        self._lock_timer.stop()
+        self.status_label.setText("已取消锁定")
+
+    def apply_locked_values(self) -> None:
+        """按固定间隔把锁定的数值重新写回游戏，完成后返回空。"""
+        page = self.current_session
+        if page is None or not page.modifier_panel.is_locked:
+            self._lock_timer.stop()
+            return
+        if page.modifier_panel.current_definition is None:
+            page.modifier_panel.unlock()
+            self._lock_timer.stop()
+            return
+        if self._apply_worker is not None and self._apply_worker.isRunning():
+            return
+        try:
+            values = page.modifier_panel.collect_values()
+        except ValueError as error:
+            page.modifier_panel.unlock()
+            page.modifier_panel.set_apply_busy(False, f"锁定已取消：{error}")
+            self._lock_timer.stop()
+            return
+        self.apply_modifier_values(values, quiet=True)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """保存全部会话并等待后台线程结束，完成后返回空。"""
         self._stop_token_drain()
+        self._lock_timer.stop()
         active_page = self.current_session
         for _workspace, page in self._sessions_by_workspace_id.values():
             if page is not active_page:
