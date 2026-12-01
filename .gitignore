@@ -40,3 +40,6 @@ data/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 真机排查时生成的候选快照
+_live_state.json
