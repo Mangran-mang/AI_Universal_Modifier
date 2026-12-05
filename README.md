@@ -4,6 +4,7 @@
 
 不需要懂内存地址，不需要记偏移，也不需要装 Cheat Engine。
 
+> 每个版本改了什么，见 [`CHANGELOG.md`](CHANGELOG.md)。
 > 项目进展、踩过的坑和验证状态，见 [`成功报告.md`](成功报告.md)。
 > 每款游戏的真实验证记录，见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。
 > 可选的外部分析工具（Il2CppDumper、repak、unluac）怎么用，见 [`外部工具说明.md`](外部工具说明.md)。
@@ -307,6 +308,17 @@ gh release create v0.2.0 "dist\AI万能修改器-0.2.0-win64.zip" `
 ```
 
 没有 `gh` 也可以直接在网页版 Release 页面手动上传 zip。
+
+### 也可以交给 CI 自动打包
+
+仓库里已经配好 `.github/workflows/release.yml`：**推一个 `v` 开头的 tag 就会自动跑测试、构建 exe、压缩并挂到 Release**，不用本地打包。
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+工作流会先跑完整测试，测试不过就不会发版；构建产物同时保留为 Actions artifact 7 天，方便排查。
 
 ### 发布时建议附带
 

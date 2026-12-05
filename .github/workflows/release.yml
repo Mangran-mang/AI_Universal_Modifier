@@ -1,0 +1,87 @@
+name: release
+
+# 打 v 开头的 tag 时自动构建 exe 并挂到 Release；也可以在 Actions 页面手动触发。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install "pyinstaller>=6.10"
+
+      - name: 运行测试
+        # 测试不过就不发版，避免把坏包发出去。
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: python run_tests.py
+
+      - name: 打包可执行文件
+        env:
+          PYTHONUTF8: "1"
+        run: python build_exe.py
+
+      - name: 压缩产物
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          if ([string]::IsNullOrWhiteSpace($version)) { $version = "dev" }
+          $source = (Resolve-Path "dist\AI万能修改器").Path
+          $target = Join-Path (Get-Location).Path "dist\AI万能修改器-$version-win64.zip"
+          if (Test-Path $target) { Remove-Item $target -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $source,
+            $target,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true)
+          Get-Item $target | Select-Object Name, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
+
+      - name: 留档构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          path: dist/AI万能修改器-*-win64.zip
+          retention-days: 7
+
+      - name: 发布到 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/AI万能修改器-*-win64.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## 下载与使用
+
+            1. 下载下方的 `AI万能修改器-*-win64.zip`
+            2. 解压到任意可写目录（不要放在 `Program Files`）
+            3. 双击 `AI万能修改器.exe`，无需安装 Python
+
+            数据保存在 exe 同级的 `data\` 文件夹，整个目录复制即可迁移。
+
+            ## 关于杀毒软件误报
+
+            本程序会读写其他进程内存，这属于修改器正常行为，但会被部分杀毒软件误报。
+            请添加信任，或从源码自行构建。如果下载被拦截，请在杀软里恢复后加入白名单。
+
+            ## 权限
+
+            如果目标游戏以管理员身份运行，本工具也需要右键「以管理员身份运行」。
