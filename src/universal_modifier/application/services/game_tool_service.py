@@ -10,6 +10,7 @@ from typing import Mapping
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
 )
+from universal_modifier.application.services.analysis_service import AnalysisService
 from universal_modifier.application.services.route_planner import (
     plan_route,
     route_catalogue,
@@ -147,6 +148,7 @@ class GameToolService:
         identity: GameIdentityProvider | None = None,
         failures: FailureMemoryRepository | None = None,
         data_directory: Path | None = None,
+        analysis: AnalysisService | None = None,
     ) -> None:
         """注入游戏、运行时、内存、经验库和可选后端，初始化后返回空。"""
         self.workspace = workspace
@@ -163,6 +165,7 @@ class GameToolService:
         self._identity = identity
         self._failures = failures
         self._data_directory = data_directory
+        self._analysis = analysis
         self._support_report: GameSupportReport | None = None
         self._profile: GameProfile | None = None
         self._route_plan: RoutePlan | None = None
@@ -747,6 +750,79 @@ class GameToolService:
         )
         binding.validate()
         return binding
+
+    def inspect_asset_container(
+        self,
+        relative_path: str,
+        location: str = ROOT_INSTALL,
+        limit: int = 60,
+    ) -> tuple[str, ...]:
+        """列出资源容器里的条目，返回路径元组。"""
+        path = self._asset_path(relative_path, location)
+        if not path.is_file():
+            raise ToolError(
+                ToolStatus.NEED_OBSERVATION,
+                f"没有找到文件：{relative_path}",
+                "请确认这个路径来自 inspect_game 报告的资源容器",
+            )
+        if self._analysis is None:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前没有可用的资源分析后端",
+                "请让玩家按 外部工具说明.md 安装分析工具，或改走其他路线",
+            )
+        try:
+            return self._analysis.list_entries(path, limit)
+        except ValueError as error:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                str(error),
+                "这条资源路线走不通，换别的路线，不要反复尝试同一个容器",
+            ) from None
+
+    def read_asset_text(
+        self,
+        relative_path: str,
+        entry: str,
+        location: str = ROOT_INSTALL,
+        max_bytes: int = 262_144,
+    ) -> str:
+        """读取资源容器里的文本条目，返回内容。"""
+        path = self._asset_path(relative_path, location)
+        if not path.is_file():
+            raise ToolError(
+                ToolStatus.NEED_OBSERVATION,
+                f"没有找到文件：{relative_path}",
+                "请先用 inspect_asset_container 确认容器里有哪些条目",
+            )
+        if self._analysis is None:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前没有可用的资源分析后端",
+                "请让玩家按 外部工具说明.md 安装分析工具",
+            )
+        try:
+            return self._analysis.read_text(path, entry, max_bytes)
+        except ValueError as error:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                str(error),
+                "请从 inspect_asset_container 的结果里挑一个文本类条目",
+            ) from None
+
+    def _asset_path(self, relative_path: str, location: str) -> Path:
+        """把相对路径解析为可读的资源文件路径，越界时抛出异常。"""
+        if self._files is not None:
+            return self._files.resolve_target(relative_path, location)
+        root = self.workspace.directory.resolve()
+        target = (root / relative_path.replace("\\", "/")).resolve()
+        if target != root and root not in target.parents:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "文件路径超出了游戏目录",
+                "请使用游戏目录内的相对路径",
+            )
+        return target
 
     def _require_files(self) -> FileModifierService:
         """要求文件后端可用，返回服务，未配置时抛出异常。"""

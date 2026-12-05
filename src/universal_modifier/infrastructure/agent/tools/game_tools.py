@@ -372,6 +372,50 @@ def create_game_tools(
             "没装的工具不要假装能用；需要时告诉玩家去装，并给出上面的用法",
         )
 
+    @tool("inspect_asset_container")
+    @budgeted(budget, "inspect_asset_container")
+    def inspect_asset_container(
+        relative_path: str,
+        location: str = "install",
+        limit: int = 60,
+    ) -> str:
+        """列出资源容器里的条目。Unity 的 .bundle 在装有 UnityPy 时可用。返回条目路径，供 read_asset_text 继续读取。"""
+        try:
+            entries = service.inspect_asset_container(relative_path, location, limit)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        if not entries:
+            return format_tool_status(
+                ToolStatus.NEED_OBSERVATION,
+                "容器里没有可列出的条目",
+                "换一个资源容器，或改走其他路线",
+            )
+        lines = [f"{relative_path} 里的条目："]
+        lines.extend(f"- {item}" for item in entries)
+        return format_tool_status(
+            ToolStatus.OK,
+            "\n".join(lines),
+            "挑文本类条目（.lua.txt / .json / .txt）用 read_asset_text 读出内容",
+        )
+
+    @tool("read_asset_text")
+    @budgeted(budget, "read_asset_text")
+    def read_asset_text(
+        relative_path: str,
+        entry: str,
+        location: str = "install",
+    ) -> str:
+        """读取资源容器里一个文本条目的内容。用来确认数值规则写在哪个脚本或数据表里。返回文本内容。"""
+        try:
+            text = service.read_asset_text(relative_path, entry, location)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"{relative_path} → {entry}\n{text}",
+            "找到承载数值的脚本或字段后，先说明它影响的是开局值还是局内余额，再决定怎么改",
+        )
+
     @tool("recall_modification_lessons")
     @budgeted(budget, "recall_modification_lessons")
     def recall_modification_lessons(
@@ -906,6 +950,8 @@ def create_game_tools(
         inspect_game,
         plan_route,
         list_analysis_tools,
+        inspect_asset_container,
+        read_asset_text,
         recall_modification_lessons,
         remember_modification_lesson,
         remember_failure,
