@@ -9,7 +9,15 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+
+def _program_directory() -> Path:
+    """返回程序所在目录：打包后取可执行文件位置，源码运行取脚本位置。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+PROJECT_ROOT = _program_directory()
 DATA_DIRECTORY = PROJECT_ROOT / "data"
 ERROR_LOG = DATA_DIRECTORY / "启动错误.log"
 RUNTIME_LOG = DATA_DIRECTORY / "运行日志.log"
@@ -122,8 +130,12 @@ def configure_qt_logging() -> None:
 
 
 def main() -> int:
-    """把源码目录加入模块路径并启动应用，返回退出码。"""
-    sys.path.insert(0, str(PROJECT_ROOT / "src"))
+    """把源码目录加入模块路径并启动应用，返回退出码。
+
+    打包运行时模块已经在包里，不需要也不应该再插入源码目录。
+    """
+    if not getattr(sys, "frozen", False):
+        sys.path.insert(0, str(PROJECT_ROOT / "src"))
     from universal_modifier.__main__ import main as application_main
 
     return application_main()

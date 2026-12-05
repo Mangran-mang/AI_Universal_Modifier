@@ -26,6 +26,9 @@ dependencies = [
     "langchain-openai>=1.0",
 ]
 
+[project.optional-dependencies]
+build = ["pyinstaller>=6.10"]
+
 [tool.uv]
 # 目前以脚本方式启动（launcher.py），暂不构建为可安装包。
 package = false
