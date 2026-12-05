@@ -10,7 +10,6 @@
 """
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 NAME = "AI万能修改器"
 SOURCE = ROOT / "src"
 ENTRY = ROOT / "launcher.py"
+ICON = ROOT / "assets" / "app.ico"
 DIST = ROOT / "dist"
 WORK = ROOT / "build"
 
@@ -38,11 +38,7 @@ EXCLUDE_MODULES = (
 def _pyinstaller_arguments() -> list[str]:
     """组装 PyInstaller 参数，返回参数列表。"""
     arguments = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
         "--noconfirm",
-        "--clean",
         "--onedir",
         "--windowed",
         "--name",
@@ -61,11 +57,32 @@ def _pyinstaller_arguments() -> list[str]:
         "universal_modifier",
         str(ENTRY),
     ]
+    if ICON.is_file():
+        # exe 文件本身的图标，同时把 assets 打进去供窗口图标使用
+        arguments.extend(["--icon", str(ICON)])
+        arguments.extend(
+            ["--add-data", f"{ROOT / 'assets'}{os.pathsep}assets"]
+        )
     for package in COLLECT_PACKAGES:
         arguments.extend(["--collect-all", package])
     for module in EXCLUDE_MODULES:
         arguments.extend(["--exclude-module", module])
     return arguments
+
+
+def _run_pyinstaller(arguments: list[str]) -> int:
+    """在当前进程内运行 PyInstaller，返回退出码。
+
+    不走子进程：子进程方式在部分带注入钩子的环境里会异常退出，
+    而 PyInstaller 本身支持直接调用。
+    """
+    from PyInstaller.__main__ import run as pyinstaller_run
+
+    try:
+        pyinstaller_run(arguments)
+    except SystemExit as error:
+        return int(error.code or 0)
+    return 0
 
 
 def _prepare_data_directory(target: Path) -> None:
@@ -104,15 +121,10 @@ def main() -> int:
         return 1
 
     print("开始打包，这一步通常需要几分钟……")
-    completed = subprocess.run(
-        _pyinstaller_arguments(),
-        cwd=ROOT,
-        check=False,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-    )
-    if completed.returncode != 0:
+    exit_code = _run_pyinstaller(_pyinstaller_arguments())
+    if exit_code != 0:
         print("打包失败，请查看上面的 PyInstaller 输出。")
-        return completed.returncode
+        return exit_code
 
     target = DIST / NAME
     executable = target / f"{NAME}.exe"

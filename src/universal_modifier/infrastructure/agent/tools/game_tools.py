@@ -460,8 +460,9 @@ def create_game_tools(
         display_name: str,
         description: str,
         files_json: str,
+        location: str = "install",
     ) -> str:
-        """在游戏模组目录安装一个本地模组。mods_directory 是相对游戏目录的模组文件夹路径（名字需含 mod 或 plugins）；folder 是本模组目录名；files_json 形如 {\"additions/scripts/Trigger.lua.txt\": \"脚本内容\"}。会做归属标记，只能覆盖和卸载本工具装的内容。返回安装位置。"""
+        """在游戏模组目录安装一个本地模组。mods_directory 是模组文件夹的相对路径（名字需含 mod 或 plugins）；location 表示它在哪：install、local_low、roaming、local、documents、steam_userdata，必须与 inspect_game 报告过的位置一致；folder 是本模组目录名；files_json 形如 {\"main.gd\": \"脚本内容\"}。会做归属标记，只能覆盖和卸载本工具装的内容。返回安装位置。"""
         try:
             destination = service.install_game_mod(
                 mods_directory,
@@ -469,6 +470,7 @@ def create_game_tools(
                 display_name,
                 description,
                 files_json,
+                location,
             )
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
@@ -480,10 +482,14 @@ def create_game_tools(
 
     @tool("uninstall_game_mod")
     @budgeted(budget, "uninstall_game_mod")
-    def uninstall_game_mod(mods_directory: str, folder: str) -> str:
-        """卸载本工具安装的模组。只会删除带本工具归属标记的目录。返回是否删除。"""
+    def uninstall_game_mod(
+        mods_directory: str,
+        folder: str,
+        location: str = "install",
+    ) -> str:
+        """卸载本工具安装的模组。只会删除带本工具归属标记的目录。location 与安装时保持一致。返回是否删除。"""
         try:
-            removed = service.uninstall_game_mod(mods_directory, folder)
+            removed = service.uninstall_game_mod(mods_directory, folder, location)
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
         if not removed:

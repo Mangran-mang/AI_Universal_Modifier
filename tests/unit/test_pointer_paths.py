@@ -117,6 +117,32 @@ class PointerPathTest(unittest.TestCase):
         )
         self.assertEqual(paths, ())
 
+    def test_finds_chain_deeper_than_three_levels(self) -> None:
+        """检查四级链在放宽深度后能被找到，并返回空。
+
+        Godot、自研引擎的对象层级常常比三级更深，这正是深搜存在的意义。
+        """
+        target = HEAP_BASE + 0x1000
+        level3 = HEAP_BASE + 0x300
+        level2 = HEAP_BASE + 0x200
+        level1 = HEAP_BASE + 0x100
+        root = MODULE_BASE + 0x200
+        self.memory.write_qword(root, level1 - 0x8)
+        self.memory.write_qword(level1, level2 - 0x8)
+        self.memory.write_qword(level2, level3 - 0x8)
+        self.memory.write_qword(level3, target - 0x8)
+        deep_offsets = (0x8, 0x8, 0x8, 0x8)
+        shallow = find_pointer_paths(self.memory, MODULES, 1, target, max_depth=3)
+        self.assertFalse(
+            any(path.offsets == deep_offsets for path in shallow),
+            "深度限制为 3 时不应该给出四级链",
+        )
+        paths = find_pointer_paths(self.memory, MODULES, 1, target, max_depth=5)
+        self.assertTrue(
+            any(path.offsets == deep_offsets for path in paths),
+            f"应找到四级链，实际：{paths}",
+        )
+
     def test_returns_empty_without_modules(self) -> None:
         """检查没有任何模块时直接返回空，并返回空。"""
         self.assertEqual(find_pointer_paths(self.memory, [], 1, HEAP_BASE), ())

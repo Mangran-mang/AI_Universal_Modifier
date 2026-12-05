@@ -28,6 +28,10 @@ STREAM_RENDER_INTERVAL_MS = 60
 
 # 等待模型产出正文期间显示的占位文案。模型的推理过程一律不外露。
 THINKING_TEXT = "思考中…"
+
+# 正文是否边生成边显示。关闭时全程只显示「思考中…」，等回复完整后一次性显示，
+# 避免玩家看到半句话和中间过程的碎片。
+RENDER_STREAM_LIVE = False
 HISTORY_PAGE_SIZE = 24
 
 
@@ -356,7 +360,8 @@ class ChatPanel(QFrame):
             self._stream_text = pending
         else:
             self._stream_text += pending
-        if self._stream_body is not None:
+        if self._stream_body is not None and RENDER_STREAM_LIVE:
+            # 关闭实时渲染时继续显示「思考中…」，正文在结束时一次性给出
             self._stream_body.setPlainText(self._stream_text)
 
     def finish_stream(self, final_text: str = "") -> None:

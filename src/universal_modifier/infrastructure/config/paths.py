@@ -30,6 +30,19 @@ def project_root() -> Path:
     return program_directory()
 
 
+def resource_path(*parts: str) -> Path:
+    """返回随程序分发的资源路径。
+
+    打包运行时资源被放在解包目录（onedir 下即 ``_internal``），
+    源码运行时就在项目根目录，因此按是否打包分别解析。
+    """
+    if is_frozen():
+        base = Path(getattr(sys, "_MEIPASS", program_directory()))
+    else:
+        base = project_root()
+    return base.joinpath(*parts)
+
+
 def fallback_data_directory() -> Path:
     """返回程序目录不可写时的备用数据目录，通常是用户本地应用数据。"""
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "."

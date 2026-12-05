@@ -30,6 +30,12 @@ from universal_modifier.infrastructure.game.locator.module_inspector import Wind
 AOB_CONTEXT_SIZE = 64
 AOB_BEFORE_TARGET = 32
 
+# 浅层搜索落空后的深搜参数。层级更深、每层候选更多、扫描预算更大，
+# 用于 Godot、自研引擎这类对象层级较深的目标。
+DEEP_MAX_DEPTH = 5
+DEEP_CANDIDATES_PER_LEVEL = 1500
+DEEP_MAX_SCAN_BYTES = 256 * 1024 * 1024
+
 
 class WindowsAddressLocator:
     """组合模块快照、内存读取和特征搜索实现定位器。"""
@@ -103,6 +109,20 @@ class WindowsAddressLocator:
             max_results=max_results,
             max_scan_bytes=max_scan_bytes,
         )
+        if not paths and max_depth < DEEP_MAX_DEPTH:
+            # 浅层没找到时再放宽一次：层级更深、每层保留更多候选。
+            # 这一步更慢，所以只在第一次完全落空时执行。
+            paths = find_pointer_paths(
+                self._memory,
+                modules,
+                process_id,
+                address,
+                pointer_size=pointer_size,
+                max_depth=DEEP_MAX_DEPTH,
+                max_results=max_results,
+                max_candidates_per_level=DEEP_CANDIDATES_PER_LEVEL,
+                max_scan_bytes=DEEP_MAX_SCAN_BYTES,
+            )
         return tuple(
             PointerChainLocator(
                 module_name=path.module_name,

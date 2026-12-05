@@ -2,14 +2,14 @@
 
 import sys
 
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from universal_modifier.application.services.game_selection_service import GameSelectionService
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
 from universal_modifier.infrastructure.config.api_key_store import ApiKeyStore, KeyringApiKeyStore
 from universal_modifier.infrastructure.game.locator.main_executable import find_main_executable
-from universal_modifier.infrastructure.config.paths import data_directory
+from universal_modifier.infrastructure.config.paths import data_directory, resource_path
 from universal_modifier.infrastructure.config.model_settings import (
     MODEL_PRESETS,
     ModelSettings,
@@ -30,6 +30,10 @@ def create_application() -> QApplication:
     """创建并配置 Qt 应用，返回应用对象。"""
     app = QApplication(sys.argv)
     app.setApplicationName("AI 万能修改器")
+    icon = resource_path("assets", "app.ico")
+    if icon.is_file():
+        # 同时作用于任务栏和窗口标题栏
+        app.setWindowIcon(QIcon(str(icon)))
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
     app.setStyleSheet(application_stylesheet())

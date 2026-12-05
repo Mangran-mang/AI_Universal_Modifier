@@ -927,8 +927,13 @@ class GameToolService:
         display_name: str,
         description: str,
         files_json: str,
+        location: str = ROOT_INSTALL,
     ) -> Path:
-        """在游戏模组目录安装本地模组，返回模组目录。"""
+        """在游戏模组目录安装本地模组，返回模组目录。
+
+        ``location`` 与文件路线一致：模组放在游戏目录外的用户数据里时，
+        需要先由侦察阶段登记该根目录，再传对应的 location。
+        """
         files = self._parse_mod_files(files_json)
         if not self._looks_like_mods_directory(mods_directory):
             raise ToolError(
@@ -952,7 +957,7 @@ class GameToolService:
                 str(error),
                 "模组文件路径必须都在模组目录内",
             ) from None
-        target = self._asset_path(mods_directory, ROOT_INSTALL)
+        target = self._asset_path(mods_directory, location)
         try:
             return ModInstaller().install(package, target)
         except (ValueError, OSError) as error:
@@ -962,7 +967,12 @@ class GameToolService:
                 "确认游戏已退出，且模组目录里没有别人的同名内容",
             ) from None
 
-    def uninstall_game_mod(self, mods_directory: str, folder: str) -> bool:
+    def uninstall_game_mod(
+        self,
+        mods_directory: str,
+        folder: str,
+        location: str = ROOT_INSTALL,
+    ) -> bool:
         """卸载本工具安装的模组，返回是否真的删除。"""
         package = GameModPackage(
             folder=folder,
@@ -971,7 +981,7 @@ class GameToolService:
             owner=MOD_OWNER,
             files=(("placeholder.txt", ""),),
         )
-        target = self._asset_path(mods_directory, ROOT_INSTALL)
+        target = self._asset_path(mods_directory, location)
         try:
             return ModInstaller().uninstall(package, target)
         except (ValueError, OSError) as error:
@@ -1031,7 +1041,14 @@ class GameToolService:
     def _asset_path(self, relative_path: str, location: str) -> Path:
         """把相对路径解析为可读的资源文件路径，越界时抛出异常。"""
         if self._files is not None:
-            return self._files.resolve_target(relative_path, location)
+            try:
+                return self._files.resolve_target(relative_path, location)
+            except ValueError as error:
+                raise ToolError(
+                    ToolStatus.NEED_OBSERVATION,
+                    str(error),
+                    "请先运行 inspect_game 确认这个位置，或改用安装目录内的路径",
+                ) from None
         root = self.workspace.directory.resolve()
         target = (root / relative_path.replace("\\", "/")).resolve()
         if target != root and root not in target.parents:
