@@ -25,6 +25,9 @@ from universal_modifier.domain.models.workspace import GameWorkspace
 # 流式文本合并渲染间隔：模型每秒可能推送上百个片段，
 # 逐个 setText 会让 QLabel 在 QScrollArea 里反复重排，严重时出现原生崩溃。
 STREAM_RENDER_INTERVAL_MS = 60
+
+# 等待模型产出正文期间显示的占位文案。模型的推理过程一律不外露。
+THINKING_TEXT = "思考中…"
 HISTORY_PAGE_SIZE = 24
 
 
@@ -107,6 +110,7 @@ class ChatPanel(QFrame):
         self._stream_body: MessageText | None = None
         self._stream_text = ""
         self._pending_stream_text = ""
+        self._awaiting_first_token = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 18)
         layout.setSpacing(10)
@@ -315,15 +319,20 @@ class ChatPanel(QFrame):
         self._update_history_button()
 
     def begin_stream(self) -> None:
-        """创建一条空的 AI 流式消息气泡，创建后返回空。"""
+        """创建一个等待中的 AI 气泡，先只显示「思考中」，创建后返回空。
+
+        模型的推理过程不外露：在拿到第一段真正的回复正文之前，
+        气泡只显示占位文案，拿到正文后立刻替换掉。
+        """
         if self._stream_row is not None:
             return
-        row, content = self._create_message_row("", is_user=False)
+        row, content = self._create_message_row(THINKING_TEXT, is_user=False)
         self.messages_layout.insertWidget(self.messages_layout.count() - 1, row)
         self._stream_row = row
         self._stream_body = content
         self._stream_text = ""
         self._pending_stream_text = ""
+        self._awaiting_first_token = True
 
     def append_stream(self, text: str) -> None:
         """缓存流式文本并按固定间隔刷新气泡，更新后返回空。"""
@@ -341,7 +350,12 @@ class ChatPanel(QFrame):
             return
         pending = self._pending_stream_text
         self._pending_stream_text = ""
-        self._stream_text += pending
+        if self._awaiting_first_token:
+            # 第一段正文到达，替换「思考中」占位而不是接在它后面
+            self._awaiting_first_token = False
+            self._stream_text = pending
+        else:
+            self._stream_text += pending
         if self._stream_body is not None:
             self._stream_body.setPlainText(self._stream_text)
 
@@ -364,6 +378,7 @@ class ChatPanel(QFrame):
         self._stream_body = None
         self._stream_text = ""
         self._pending_stream_text = ""
+        self._awaiting_first_token = False
         self.stream_timer.stop()
 
     def cancel_stream(self) -> None:
@@ -377,6 +392,7 @@ class ChatPanel(QFrame):
         self._stream_body = None
         self._stream_text = ""
         self._pending_stream_text = ""
+        self._awaiting_first_token = False
 
     def scroll_to_bottom(self) -> None:
         """把消息滚动条移动到最新位置，完成后返回空。"""

@@ -15,6 +15,30 @@ from universal_modifier.domain.models.modifier import ModifierDefinition
 from universal_modifier.domain.models.session_archive import MAX_CONTEXT_MESSAGE_CHARS, MAX_CONTEXT_MESSAGES
 from universal_modifier.bootstrap.tool_container import GameToolkit
 
+# 各家模型把推理内容放在不同字段里，统一在这里识别。
+REASONING_KEYS = ("reasoning_content", "reasoning", "thinking")
+
+
+def _is_reasoning_chunk(chunk: Any) -> bool:
+    """判断一个流式片段是否是模型推理内容，返回布尔值。
+
+    推理过程只服务模型自己，玩家看到会一头雾水，因此一律丢弃。
+    只有推理、没有正文的片段也应该被跳过。
+    """
+    extra = getattr(chunk, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        for key in REASONING_KEYS:
+            value = extra.get(key)
+            if value:
+                return True
+    metadata = getattr(chunk, "response_metadata", None)
+    if isinstance(metadata, dict):
+        for key in REASONING_KEYS:
+            if metadata.get(key):
+                return True
+    return False
+
+
 SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对象是完全不懂技术的普通玩家。
 
 目标：通过工具帮助用户找到单机游戏中的数值，并生成可在右侧使用的修改器。你不能直接和用户讨论内存地址、PID、工具名、扫描会话 ID、API、数据库或内部实现。
@@ -216,6 +240,9 @@ class GameAgentSession:
             elif mode == "messages" and isinstance(payload, tuple) and len(payload) == 2:
                 chunk, _metadata = payload
                 if getattr(chunk, "tool_call_chunks", None):
+                    continue
+                if _is_reasoning_chunk(chunk):
+                    # 推理过程只用于模型内部思考，绝不推给界面
                     continue
                 text = message_content_text(getattr(chunk, "content", ""))
                 if text:

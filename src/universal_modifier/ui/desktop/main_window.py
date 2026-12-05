@@ -627,6 +627,9 @@ class MainWindow(QMainWindow):
         self._agent_worker = worker
         self._agent_page = page
         self._agent_input = text
+        # 先把「思考中」占位显示出来，模型的推理过程不会出现在对话里
+        if self._page_is_alive(page):
+            page.chat_panel.begin_stream()
         self._start_token_drain()
         worker.start()
 
