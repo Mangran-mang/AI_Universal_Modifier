@@ -103,6 +103,7 @@ def build_game_toolkit(
         saves=UserDataSaveLocator(),
         identity=GameIdentityInspector(),
         failures=JsonlFailureMemoryRepository(data_root),
+        data_directory=data_root,
     )
     budget = ToolBudget()
     return GameToolkit(

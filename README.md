@@ -9,6 +9,7 @@ it back, and verifies that it can relocate the same value after a game restart.
 No injection, no code hooks, no anti-cheat bypass.
 
 > 项目进展、踩过的坑和验证状态，见 [`成功报告.md`](成功报告.md)。
+> 可选的外部分析工具（Il2CppDumper、repak、unluac）如何安装和使用，见 [`外部工具说明.md`](外部工具说明.md)。
 
 ---
 

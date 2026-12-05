@@ -66,6 +66,12 @@ class GameProfile:
     install_config_files: tuple[str, ...] = ()
     adapter_available: bool = False
     notes: tuple[str, ...] = ()
+    # 资源包里的可读脚本或数据文件（Unity 的 .bundle、UE 的 .pak 等）。
+    asset_bundles: tuple[str, ...] = ()
+    # 游戏是否自带官方模组加载器，可供本地模组扩展。
+    mod_support: bool = False
+    # 本机可用的外部逆向分析工具名称，例如 il2cpp_dumper。
+    external_tools: tuple[str, ...] = ()
 
 
 class ModificationRoute(StrEnum):
@@ -74,6 +80,9 @@ class ModificationRoute(StrEnum):
     SAVE_FILE = "save_file"
     SEMANTIC_ADAPTER = "semantic_adapter"
     MEMORY_SCAN = "memory_scan"
+    ASSET_SCRIPT = "asset_script"
+    GAME_MOD = "game_mod"
+    EXTERNAL_ANALYSIS = "external_analysis"
     REFUSED = "refused"
 
 
@@ -81,8 +90,59 @@ ROUTE_LABELS: dict[ModificationRoute, str] = {
     ModificationRoute.SAVE_FILE: "存档或配置文件",
     ModificationRoute.SEMANTIC_ADAPTER: "游戏语义适配器",
     ModificationRoute.MEMORY_SCAN: "通用内存扫描",
+    ModificationRoute.ASSET_SCRIPT: "游戏资源包里的脚本或数据",
+    ModificationRoute.GAME_MOD: "游戏官方模组接口",
+    ModificationRoute.EXTERNAL_ANALYSIS: "外部逆向工具分析后改造",
     ModificationRoute.REFUSED: "不支持修改",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class RouteOption:
+    """描述一条可选的修改路线，只提供信息，不替模型做决定。"""
+
+    route: ModificationRoute
+    available: bool
+    confidence: str
+    requires: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+    steps: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def label(self) -> str:
+        """返回路线名称的中文说明。"""
+        return ROUTE_LABELS[self.route]
+
+
+@dataclass(frozen=True, slots=True)
+class RouteCatalogue:
+    """列出当前游戏的全部可选路线和已知事实。
+
+    这里刻意不做排序和强制推荐：先给模型一份完整清单和事实，
+    由它结合玩家目标判断先走哪条，必要时还可以组合。
+    """
+
+    options: tuple[RouteOption, ...] = ()
+    facts: tuple[str, ...] = ()
+
+    @property
+    def usable(self) -> tuple[RouteOption, ...]:
+        """返回当前条件下可直接尝试的路线，数据元组。"""
+        return tuple(item for item in self.options if item.available)
+
+    @property
+    def suggested(self) -> RouteOption | None:
+        """返回把握最高的一条可用路线，没有时返回空值。"""
+        ordered = sorted(
+            self.usable,
+            key=lambda item: CONFIDENCE_RANK.get(item.confidence, 0),
+            reverse=True,
+        )
+        return ordered[0] if ordered else None
+
+
+CONFIDENCE_RANK: dict[str, int] = {"高": 3, "中": 2, "低": 1}
 
 
 @dataclass(frozen=True, slots=True)

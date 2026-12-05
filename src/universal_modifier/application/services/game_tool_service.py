@@ -3,13 +3,22 @@
 from dataclasses import dataclass, field, replace
 from collections import Counter
 import math
+from pathlib import Path
 from threading import Lock
 from typing import Mapping
 
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
 )
-from universal_modifier.application.services.route_planner import plan_route
+from universal_modifier.application.services.route_planner import (
+    plan_route,
+    route_catalogue,
+)
+from universal_modifier.infrastructure.game.analysis.external_tools import (
+    detect_available,
+    detect_mod_support,
+    scan_asset_containers,
+)
 from universal_modifier.domain.models.common import new_id
 from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
@@ -20,7 +29,11 @@ from universal_modifier.domain.models.file_target import (
     FileFormat,
 )
 from universal_modifier.domain.models.game_identity import GameIdentity
-from universal_modifier.domain.models.game_profile import GameProfile, RoutePlan
+from universal_modifier.domain.models.game_profile import (
+    GameProfile,
+    RouteCatalogue,
+    RoutePlan,
+)
 from universal_modifier.domain.models.game_support import (
     GameSupportReport,
     SupportVerdict,
@@ -133,6 +146,7 @@ class GameToolService:
         saves: SaveLocator | None = None,
         identity: GameIdentityProvider | None = None,
         failures: FailureMemoryRepository | None = None,
+        data_directory: Path | None = None,
     ) -> None:
         """注入游戏、运行时、内存、经验库和可选后端，初始化后返回空。"""
         self.workspace = workspace
@@ -148,11 +162,17 @@ class GameToolService:
         self._saves = saves
         self._identity = identity
         self._failures = failures
+        self._data_directory = data_directory
         self._support_report: GameSupportReport | None = None
         self._profile: GameProfile | None = None
         self._route_plan: RoutePlan | None = None
         self._effect_checks: dict[str, _EffectCheck] = {}
         self._effect_lock = Lock()
+
+    @property
+    def data_directory(self) -> Path | None:
+        """返回本工具的数据目录，未配置时返回空值。"""
+        return self._data_directory
 
     def game_support(self) -> GameSupportReport:
         """判断当前游戏是否属于支持范围，返回可行性结论。"""
@@ -201,14 +221,23 @@ class GameToolService:
             save_candidates=tuple(saves),
             install_config_files=config_files,
             adapter_available=self._adapter_available(identity),
+            asset_bundles=scan_asset_containers(self.workspace.directory),
+            mod_support=detect_mod_support(
+                (self.workspace.directory, *(item.path for item in saves))
+            ),
+            external_tools=detect_available(self._data_directory),
         )
         return self._profile
 
     def route_plan(self) -> RoutePlan:
-        """根据游戏画像给出推荐路线，返回计划。"""
+        """根据游戏画像给出建议路线，返回计划。"""
         if self._route_plan is None:
             self._route_plan = plan_route(self.game_profile())
         return self._route_plan
+
+    def route_catalogue(self) -> RouteCatalogue:
+        """列出当前游戏的全部可选路线，返回候选清单。"""
+        return route_catalogue(self.game_profile())
 
     def _adapter_available(self, identity: GameIdentity | None) -> bool:
         """判断当前游戏是否有内置语义适配器，返回布尔值。"""

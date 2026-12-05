@@ -16,6 +16,9 @@ from universal_modifier.domain.models.experience import ExperienceRecord, Method
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
 from universal_modifier.domain.models.failure_memory import FailureRecord
 from universal_modifier.domain.models.game_profile import ModificationRoute
+from universal_modifier.infrastructure.game.analysis.external_tools import (
+    describe_tools,
+)
 from universal_modifier.domain.models.game_support import SupportVerdict
 from universal_modifier.domain.models.memory_scan import MAX_REFINEMENT_CANDIDATES, ScanSession
 from universal_modifier.infrastructure.game.mods.meme_mayhem_gold import supports_gold_mod
@@ -297,48 +300,76 @@ def create_game_tools(
                 "安装目录里可编辑的文件："
                 + "、".join(profile.install_config_files[:5])
             )
+        if profile.asset_bundles:
+            lines.append(
+                "资源包或脚本容器："
+                + "、".join(profile.asset_bundles[:5])
+                + "（游戏可能把数值规则写在其中）"
+            )
+        lines.append(f"官方模组加载器：{'有' if profile.mod_support else '未发现'}")
+        lines.append(
+            "可用外部分析工具："
+            + ("、".join(profile.external_tools) or "无（见 外部工具说明.md）")
+        )
         return format_tool_status(
             ToolStatus.OK,
             "\n".join(lines),
-            "接下来调用 plan_route 获取推荐路线，再按路线动手",
+            "接下来调用 plan_route 拿到路线清单，自己挑一条动手",
         )
 
     @tool("plan_route")
     @budgeted(budget, "plan_route")
     def plan_route() -> str:
-        """按游戏画像给出推荐的修改路线、理由和需要依次执行的步骤。返回路线名称、把握程度和步骤。"""
+        """列出当前游戏所有可选的修改路线、适用条件和风险。这是参考清单而不是命令：可以任选一条、组合多条，或采用清单外的做法。返回每条路线的可用性、把握程度、条件、步骤和注意事项。"""
         try:
-            plan = service.route_plan()
+            catalogue = service.route_catalogue()
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
-        lines = [
-            f"推荐路线：{plan.label}",
-            f"把握程度：{plan.confidence}",
-            "理由：",
-        ]
-        lines.extend(f"- {item}" for item in plan.reasons)
-        lines.append("步骤：")
-        lines.extend(
-            f"{index}. {item}" for index, item in enumerate(plan.steps, start=1)
-        )
-        refused = plan.route is ModificationRoute.REFUSED
-        next_step = "严格按上面的步骤执行，不要跳过核对"
-        if not refused and supports_gold_mod(service.workspace.directory):
-            lines.insert(0,
-                "普通对局开局金币优先路线（《超级键盘侠》Steam 0.24.47 已实测）："
-                "「修改器」面板的「普通对局 · 开局金币」可设置下一局的基础金额。保存退出游戏后应用并新开普通对局。"
-                "如果玩家要改当前局的即时余额，说明生效时机。下面的通用路线适用于其他目标。"
+        lines = ["已知事实："]
+        lines.extend(f"- {item}" for item in catalogue.facts)
+        if supports_gold_mod(service.workspace.directory):
+            lines.append(
+                "已知可用入口：《超级键盘侠》Steam 0.24.47 的「修改器」面板提供"
+                "「普通对局 · 开局金币」，保存退出游戏后应用并新开普通对局即可生效。"
             )
-            next_step = "按玩家目标选择入口。检索「金币」经验可查看适用版本和真实购买记录。"
-        if plan.warnings:
-            lines.append("风险提示：")
-            lines.extend(f"- {item}" for item in plan.warnings)
+        lines.append("")
+        lines.append("可选路线（不排序，由你结合玩家目标判断）：")
+        for index, option in enumerate(catalogue.options, start=1):
+            state = "可用" if option.available else "暂不可用"
+            lines.append(f"{index}. {option.label}｜{state}｜把握 {option.confidence}")
+            for reason in option.reasons:
+                lines.append(f"   理由：{reason}")
+            for need in option.requires:
+                lines.append(f"   条件：{need}")
+            for step in option.steps:
+                lines.append(f"   步骤：{step}")
+            for warning in option.warnings:
+                lines.append(f"   注意：{warning}")
+        if not catalogue.usable:
+            return format_tool_status(
+                ToolStatus.UNSUPPORTED,
+                "\n".join(lines),
+                "没有可用路线，把原因如实告诉玩家",
+            )
         return format_tool_status(
-            ToolStatus.UNSUPPORTED if refused else ToolStatus.OK,
+            ToolStatus.OK,
             "\n".join(lines),
-            "直接告诉玩家这款游戏不支持修改，不要扫描"
-            if refused
-            else next_step,
+            "挑一条最可能成功的先试；一条走不通就换另一条，"
+            "同一招不要重复三次以上。清单外有更合适的做法也可以直接试",
+        )
+
+    @tool("list_analysis_tools")
+    @budgeted(budget, "list_analysis_tools")
+    def list_analysis_tools() -> str:
+        """列出本机可用的外部分析工具、各自用途和用法。常规路线都不适用、需要看清游戏结构时调用。返回工具清单和安装位置。"""
+        try:
+            text = describe_tools(service.data_directory)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            text,
+            "没装的工具不要假装能用；需要时告诉玩家去装，并给出上面的用法",
         )
 
     @tool("recall_modification_lessons")
@@ -874,6 +905,7 @@ def create_game_tools(
         check_game_support,
         inspect_game,
         plan_route,
+        list_analysis_tools,
         recall_modification_lessons,
         remember_modification_lesson,
         remember_failure,

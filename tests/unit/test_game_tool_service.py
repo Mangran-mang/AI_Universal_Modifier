@@ -427,6 +427,7 @@ class ToolContainerTest(unittest.TestCase):
             self.assertIn("apply_sqlite_change", names)
             self.assertIn("resume_last_scan", names)
             self.assertIn("find_file_fields", names)
+            self.assertIn("list_analysis_tools", names)
             self.assertTrue((root / "数据" / "经验库.jsonl").exists())
             self.assertTrue((root / "数据" / "经验库.md").exists())
             self.assertTrue((root / "数据" / "经验包").is_dir())
