@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
+from universal_modifier.infrastructure.persistence.experiences.verified_lessons import verified_lessons
 
 _FILE_LOCK = threading.Lock()
 
@@ -25,6 +26,23 @@ class JsonlExperienceRepository:
         if not jsonl_existed or not self._markdown_path.exists():
             with _FILE_LOCK:
                 self._render_markdown(self._load_all())
+
+    @classmethod
+    def for_game(cls, data_directory: Path, game_directory: Path) -> "JsonlExperienceRepository":
+        repository = cls(data_directory)
+        with _FILE_LOCK:
+            records = repository._load_all()
+            existing = {(record.id, record.game_key) for record in records}
+            missing = [
+                record for record in verified_lessons(game_directory)
+                if (record.id, record.game_key) not in existing
+            ]
+            if missing:
+                with repository._jsonl_path.open("a", encoding="utf-8") as file:
+                    for record in missing:
+                        file.write(json.dumps(repository._record_to_dict(record), ensure_ascii=False) + "\n")
+                repository._render_markdown(records + missing)
+        return repository
 
     def save(self, record: ExperienceRecord) -> None:
         """追加一条成功经验并重新生成 Markdown，保存后返回空。"""
@@ -61,12 +79,13 @@ class JsonlExperienceRepository:
                         record.game_name,
                         record.task,
                         record.why_success,
+                        record.evidence,
                         " ".join(record.tags),
                         " ".join(record.steps),
                     ]
                 ).casefold()
             ]
-        candidates.sort(key=lambda item: item.created_at, reverse=True)
+        candidates.sort(key=lambda item: (item.scope is MethodScope.GAME, item.created_at), reverse=True)
         return candidates[: max(1, min(limit, 50))]
 
     def _load_all(self) -> list[ExperienceRecord]:
@@ -156,6 +175,7 @@ class JsonlExperienceRepository:
         lines: list[str] = []
         for record in records:
             title = record.task.replace("\n", " ").strip()
+            source = {"auto": "自动记录", "verified": "项目实测"}.get(record.source, "AI 总结")
             heading = f"### {title}" if record.scope is MethodScope.GENERAL else (
                 f"### {record.game_name} · {title}"
             )
@@ -166,7 +186,7 @@ class JsonlExperienceRepository:
                     f"- 方法类型：`{record.method_kind.value}`",
                     f"- 为什么成功：{record.why_success}",
                     f"- 标签：{'、'.join(record.tags) or '无'}",
-                    f"- 来源：{'自动记录' if record.source == 'auto' else 'AI 总结'}",
+                    f"- 来源：{source}",
                     f"- 时间：{record.created_at.astimezone().strftime('%Y-%m-%d %H:%M:%S')}",
                     "- 步骤：",
                 ]
@@ -174,5 +194,7 @@ class JsonlExperienceRepository:
             lines.extend(
                 f"  {index}. {step}" for index, step in enumerate(record.steps, start=1)
             )
+            if record.evidence:
+                lines.append(f"- 验证记录：{record.evidence}")
             lines.append("")
         return lines

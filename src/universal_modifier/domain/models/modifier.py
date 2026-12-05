@@ -31,6 +31,12 @@ class PersistenceStatus(StrEnum):
     EXPIRED = "expired"
 
 
+class EffectStatus(StrEnum):
+    UNVERIFIED = "unverified"
+    CONFIRMED = "confirmed"
+    INEFFECTIVE = "ineffective"
+
+
 @dataclass(frozen=True, slots=True)
 class ModifierField:
     """描述一个修改项的显示名称、数据类型和取值范围。"""
@@ -90,6 +96,7 @@ class ModifierDefinition:
     last_error: str = ""
     id: str = field(default_factory=new_id)
     created_at: datetime = field(default_factory=utc_now)
+    effect_status: EffectStatus = EffectStatus.UNVERIFIED
 
     @property
     def validation_runs(self) -> int:

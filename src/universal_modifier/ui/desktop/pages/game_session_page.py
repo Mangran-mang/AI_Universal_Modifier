@@ -32,17 +32,21 @@ class GameSessionPage(QWidget):
         """为指定游戏创建独立页面，初始化后返回空。"""
         super().__init__(parent)
         self.workspace = workspace
+        self.save_baseline: dict[str, str] | None = None
+        self.save_observation = ""
         self.context_messages = context_messages
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(1)
+        self.splitter.setChildrenCollapsible(False)
         self.chat_panel = ChatPanel()
         self.modifier_panel = ModifierPanel()
         self.splitter.addWidget(self.chat_panel)
         self.splitter.addWidget(self.modifier_panel)
-        self.splitter.setSizes([720, 340])
+        self.splitter.setSizes([820, 312])
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 0)
         layout.addWidget(self.splitter)

@@ -2,10 +2,13 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+import re
 
 from universal_modifier.domain.models.modifier import ModifierValueType
 
 ROOT_INSTALL = "install"
+SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+SAVE_FILE_SUFFIXES = SQLITE_SUFFIXES | {".json", ".ini", ".cfg", ".conf", ".properties"}
 # 允许写入的存档根类别，必须与侦察阶段报告过的存档位置对应。
 ROOT_KIND_NAMES: dict[str, str] = {
     "local_low": "local_low",
@@ -31,6 +34,14 @@ class FileFormat(StrEnum):
     INI = "ini"
 
 
+def is_save_location(root: str) -> bool:
+    """允许安装目录、原有位置类别及由侦察阶段生成的目录标识。"""
+    kind, separator, identifier = root.partition(":")
+    if not separator:
+        return root == ROOT_INSTALL or root in ROOT_KIND_NAMES
+    return kind in ROOT_KIND_NAMES and re.fullmatch(r"[0-9a-f]{16}", identifier) is not None
+
+
 @dataclass(frozen=True, slots=True)
 class FileFieldBinding:
     """把一个游戏文件中的字段绑定到界面输入项。
@@ -54,11 +65,8 @@ class FileFieldBinding:
             raise ValueError("文件路径不能为空")
         if path.startswith(("/", "\\")) or ".." in path.replace("\\", "/").split("/"):
             raise ValueError("文件路径必须是所在目录内的相对路径")
-        if self.root != ROOT_INSTALL and self.root not in ROOT_KIND_NAMES:
+        if not is_save_location(self.root):
             raise ValueError(f"不支持的存档位置类别：{self.root}")
-
-
-
         if not self.selector:
             raise ValueError("必须指定要修改的字段位置")
         if self.format is FileFormat.INI and len(self.selector) > 2:

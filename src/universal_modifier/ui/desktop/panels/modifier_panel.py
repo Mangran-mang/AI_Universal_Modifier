@@ -10,14 +10,17 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStackedLayout,
     QVBoxLayout,
     QWidget,
 )
 
 from universal_modifier.domain.models.modifier import (
+    EffectStatus,
     ModifierDefinition,
     ModifierField,
     ModifierScalar,
@@ -61,29 +64,29 @@ class ModifierPanel(QFrame):
     apply_requested = Signal(dict)
     validation_requested = Signal()
     lock_changed = Signal(bool)
+    gold_mod_requested = Signal(int)
+    campaign_gold_requested = Signal(object)
+    effect_reported = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """构建修改器的三种显示状态，初始化后返回空。"""
         super().__init__(parent)
-        self.setObjectName("Panel")
+        self.setObjectName("Inspector")
         self.setMinimumWidth(280)
         self.editors: dict[str, QWidget] = {}
         self.field_buttons: dict[str, QPushButton] = {}
         self.current_definition: ModifierDefinition | None = None
+        self.effect_check_id: str | None = None
         outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(20, 22, 20, 20)
+        outer_layout.setContentsMargins(17, 22, 17, 16)
         outer_layout.setSpacing(12)
 
-        eyebrow = QLabel("03  我的修改器")
-        eyebrow.setObjectName("PanelEyebrow")
-        title = QLabel("生成后在这里使用")
-        title.setObjectName("PanelTitle")
-        description = QLabel("AI 制作完成后，你只需修改数值并点击应用。")
-        description.setObjectName("Description")
-        description.setWordWrap(True)
-        outer_layout.addWidget(eyebrow)
+        title = QLabel("我的修改器")
+        title.setObjectName("InspectorTitle")
         outer_layout.addWidget(title)
-        outer_layout.addWidget(description)
+        self.gold_mod_card = self._create_gold_mod_card()
+        self.gold_mod_card.hide()
+        outer_layout.addWidget(self.gold_mod_card)
 
         self.stack = QStackedLayout()
         outer_layout.addLayout(self.stack, 1)
@@ -98,6 +101,62 @@ class ModifierPanel(QFrame):
         self.status_label.setObjectName("Muted")
         self.status_label.setWordWrap(True)
         outer_layout.addWidget(self.status_label)
+
+    def _create_gold_mod_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("SelectionCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(15, 16, 15, 14)
+        layout.setSpacing(12)
+        title = QLabel("普通对局 · 开局金币")
+        title.setObjectName("SectionTitle")
+        layout.addWidget(title)
+        self.gold_mod_help = QLabel("退出游戏后应用，下次新开普通对局时领取。")
+        self.gold_mod_help.setObjectName("Description")
+        self.gold_mod_help.setWordWrap(True)
+        layout.addWidget(self.gold_mod_help)
+
+        input_row = QHBoxLayout()
+        label = QLabel("基础金币")
+        self.gold_mod_amount = QSpinBox()
+        self.gold_mod_amount.setObjectName("CampaignAmount")
+        self.gold_mod_amount.setGroupSeparatorShown(True)
+        self.gold_mod_amount.setAlignment(Qt.AlignmentFlag.AlignRight)
+        label.setBuddy(self.gold_mod_amount)
+        input_row.addWidget(label)
+        input_row.addWidget(self.gold_mod_amount, 1)
+        layout.addLayout(input_row)
+
+        self.campaign_button = QPushButton("应用到普通对局")
+        self.campaign_button.setObjectName("PrimaryButton")
+        self.campaign_button.clicked.connect(
+            lambda: self.campaign_gold_requested.emit(self.gold_mod_amount.value())
+        )
+        layout.addWidget(self.campaign_button)
+        extras = QHBoxLayout()
+        self.restore_campaign_button = QPushButton("还原原版金币")
+        self.restore_campaign_button.setObjectName("TextButton")
+        self.restore_campaign_button.clicked.connect(lambda: self.campaign_gold_requested.emit(None))
+        extras.addWidget(self.restore_campaign_button)
+        extras.addStretch()
+        more = QPushButton("更多")
+        more.setObjectName("TextButton")
+        menu = QMenu(more)
+        self.gold_mod_action = menu.addAction("生成金币模组")
+        self.gold_mod_action.triggered.connect(
+            lambda: self.gold_mod_requested.emit(self.gold_mod_amount.value())
+        )
+        more.setMenu(menu)
+        extras.addWidget(more)
+        layout.addLayout(extras)
+        return card
+
+    def enable_gold_mod(self, default: int, maximum: int) -> None:
+        self.gold_mod_amount.setRange(1, maximum)
+        self.gold_mod_amount.setValue(default)
+        self.gold_mod_card.show()
+        for label in self.empty_page.findChildren(QLabel):
+            label.hide()
 
     def _create_empty_page(self) -> QWidget:
         """创建尚未生成修改器时的页面，并返回页面组件。"""
@@ -151,6 +210,7 @@ class ModifierPanel(QFrame):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         container = QWidget()
+        container.setObjectName("FieldContainer")
         self.form_layout = QFormLayout(container)
         self.form_layout.setContentsMargins(0, 6, 4, 6)
         self.form_layout.setSpacing(12)
@@ -165,6 +225,23 @@ class ModifierPanel(QFrame):
         self.validate_button.clicked.connect(self.validation_requested.emit)
         self.validate_button.hide()
         layout.addWidget(self.validate_button)
+
+        self.effect_check = QWidget()
+        effect_layout = QVBoxLayout(self.effect_check)
+        effect_layout.setContentsMargins(0, 0, 0, 0)
+        prompt = QLabel("请回到游戏实际使用一次这项数值，再确认效果。")
+        prompt.setWordWrap(True)
+        effect_layout.addWidget(prompt)
+        choices = QHBoxLayout()
+        for label, effective in (("游戏内已生效", True), ("无效果", False)):
+            button = QPushButton(label)
+            button.setObjectName("SmallButton")
+            button.clicked.connect(lambda _checked, selected=effective: self.effect_reported.emit(selected))
+            choices.addWidget(button)
+        effect_layout.addLayout(choices)
+        self.effect_check.hide()
+        layout.addWidget(self.effect_check)
+
         self.apply_button = QPushButton("一键应用全部修改")
         self.apply_button.setObjectName("PrimaryButton")
         self.apply_button.clicked.connect(self.emit_values)
@@ -244,6 +321,7 @@ class ModifierPanel(QFrame):
         self.editors.clear()
         self.field_buttons.clear()
         self.current_definition = None
+        self.show_effect_check(None)
 
     def _create_field_row(self, field: ModifierField, editor: QWidget) -> QWidget:
         """创建带单项修改按钮的字段行，返回行组件。"""
@@ -294,10 +372,18 @@ class ModifierPanel(QFrame):
             self.editors[field.key] = editor
             self.form_layout.addRow(field.label, self._create_field_row(field, editor))
         self.current_definition = definition
+        self.set_apply_busy(False)
         self.status_label.setText(
-            "填写数值后点单项“修改”，或点底部“一键应用全部修改”。"
+            "填写数值后试用，并在游戏里确认效果。"
+            if definition.effect_status is EffectStatus.UNVERIFIED
+            else "已通过游戏内验证。" if definition.effect_status is EffectStatus.CONFIRMED
+            else "这项试用无效果，请继续向 AI 提供游戏画面上的当前数值。"
         )
         self.stack.setCurrentWidget(self.form_page)
+
+    def show_effect_check(self, check_id: str | None) -> None:
+        self.effect_check_id = check_id
+        self.effect_check.setVisible(check_id is not None)
 
     def _read_editor_value(self, editor: QWidget) -> ModifierScalar:
         """读取一个输入控件的值，返回对应修改值。"""
@@ -351,15 +437,18 @@ class ModifierPanel(QFrame):
             self.current_definition is not None
             and self.current_definition.persistence_status is PersistenceStatus.EXPIRED
         )
-        self.apply_button.setEnabled(not busy and not expired)
+        effect = self.current_definition.effect_status if self.current_definition is not None else None
+        blocked = expired or effect is EffectStatus.INEFFECTIVE
+        self.apply_button.setEnabled(not busy and not blocked)
         self.apply_button.setText(
-            "修改器已失效，请重新制作"
-            if expired
+            "请重新制作"
+            if blocked
             else ("正在应用……" if busy else "一键应用全部修改")
         )
-        self.validate_button.setEnabled(not busy and not expired)
-        self.lock_button.setEnabled(not expired)
+        self.validate_button.setEnabled(not busy and not blocked)
+        self.lock_button.setEnabled(not blocked and effect in (None, EffectStatus.CONFIRMED))
+        self.effect_check.setEnabled(not busy)
         for button in self.field_buttons.values():
-            button.setEnabled(not busy and not expired)
+            button.setEnabled(not busy and not blocked)
         if message:
             self.status_label.setText(message)

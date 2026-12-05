@@ -1,5 +1,6 @@
 PySide6-Essentials>=6.8
 psutil>=6.0
+UnityPy==1.25.4
 keyring>=25.0
 langchain>=1.0
 langchain-openai>=1.0

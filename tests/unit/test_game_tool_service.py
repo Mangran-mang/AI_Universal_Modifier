@@ -2,7 +2,10 @@
 
 import tempfile
 import unittest
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from universal_modifier.application.services.game_tool_service import GameToolService
 from universal_modifier.domain.models.memory_scan import (
@@ -181,10 +184,35 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(result.success)
         self.assertEqual(self.memory.values[0x2000], 9999)
+        self.assertEqual(self.service.recall_lessons(), [])
+        with self.assertRaisesRegex(ValueError, "游戏内效果"):
+            await self.service.apply_modifier(modifier.id, {"gold": 9999}, quiet=True)
+        self.service.record_modifier_effect(modifier.id, result.effect_check_id, True)
         recorded = self.service.recall_lessons()
         self.assertEqual(len(recorded), 1)
         self.assertEqual(recorded[0].task, "把金币改成 9999")
         self.assertIn("筛选", recorded[0].why_success)
+
+    async def test_readback_only_candidate_can_be_rejected_and_is_not_reused(self) -> None:
+        ambiguous = self.service.scan_value("int32", "100")
+        with self.assertRaises(ToolError):
+            self.service.create_modifier(ambiguous.id, "gold", "金币")
+
+        session = self.service.scan_value("int32", "50")
+        modifier = self.service.create_modifier(session.id, "gold", "金币")
+        first = await self.service.apply_modifier(modifier.id, {"gold": 250})
+        second = await self.service.apply_modifier(modifier.id, {"gold": 300})
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.service.record_modifier_effect(modifier.id, first.effect_check_id, True)
+        review = self.service.record_modifier_effect(modifier.id, second.effect_check_id, False)
+        self.assertFalse(review.success)
+        self.assertEqual(self.service.recall_lessons(), [])
+        with self.assertRaisesRegex(ValueError, "无效果"):
+            await self.service.apply_modifier(modifier.id, {"gold": 500})
+        self.assertEqual(self.memory.values[0x3000], 300)
+        repeated = self.service.scan_value("int32", "300")
+        with self.assertRaisesRegex(ToolError, "已经试过"):
+            self.service.create_modifier(repeated.id, "gold", "金币")
 
     async def test_remember_general_and_game_specific_lessons(self) -> None:
         """检查通用方法和游戏特例可分别保存并检索，并返回空。"""
@@ -251,7 +279,7 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_new_run_clears_scans_and_modifiers(self) -> None:
         """检查开始新对局会清除旧扫描和修改器，并返回空。"""
-        session = self.service.scan_value("int32", "100")
+        session = self.service.scan_value("int32", "50")
         self.service.create_modifier(session.id, "gold", "金币")
         cleared_scans, cleared_modifiers = self.service.start_new_run()
         self.assertEqual((cleared_scans, cleared_modifiers), (1, 1))
@@ -297,8 +325,11 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
                 "success_reason": "候选已收敛并读回验证",
             }
         )
-        self.assertIn("成功", str(applied))
+        self.assertIn("等待确认实际效果", str(applied))
         self.assertEqual(self.memory.values[0x2000], 7777)
+        self.assertEqual(self.service.recall_lessons(), [])
+        pending = self.service.pending_effect_check_id(modifier.id)
+        self.service.record_modifier_effect(modifier.id, pending, True)
         lessons = tools["recall_modification_lessons"].invoke({})
         self.assertIn("为什么成功", str(lessons))
         remembered = tools["remember_modification_lesson"].invoke(
@@ -316,6 +347,53 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
 
 class ToolContainerTest(unittest.TestCase):
     """验证完整工具集和经验数据库能够装配。"""
+
+    def test_cloud_markers_allow_local_tools_to_proceed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "google-services.json").write_text("{}")
+            toolkit = build_game_toolkit(GameWorkspace("Game", None, root), root / "tool-data")
+            tools = {tool.name: tool for tool in toolkit.tools}
+            result = tools["check_game_support"].invoke({})
+            self.assertTrue(result.startswith("状态：ok"))
+            self.assertNotIn("服务器", result)
+
+    def test_sqlite_route_keeps_two_steam_accounts_separate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            install = root / "Steam" / "steamapps" / "common" / "TestGame"
+            install.mkdir(parents=True)
+            (install / "steam_appid.txt").write_text("12345")
+            for account in ("111", "222"):
+                folder = root / "Steam" / "userdata" / account / "12345"
+                folder.mkdir(parents=True)
+                with closing(sqlite3.connect(folder / "slot.DB")) as db:
+                    db.execute("CREATE TABLE player (gold INTEGER)")
+                    db.execute("INSERT INTO player VALUES (50)")
+                    db.commit()
+            workspace = GameWorkspace(name="TestGame", executable_path=None, directory=install)
+            toolkit = build_game_toolkit(workspace, root / "tool-data")
+            tools = {tool.name: tool for tool in toolkit.tools}
+            with patch("universal_modifier.infrastructure.game.diagnostics.save_locator._search_roots", return_value=()):
+                inspection = tools["inspect_game"].invoke({})
+            first, second = toolkit.service.game_profile().save_candidates
+            self.assertNotEqual(first.location, second.location)
+            self.assertIn(second.location, inspection)
+            self.assertIn("inspect_sqlite", tools["plan_route"].invoke({}))
+            args = dict(relative_path="slot.DB", table="player", column="gold", key_value="1")
+            with self.assertRaisesRegex(ValueError, "多个存档目录"):
+                toolkit.service.read_sqlite_field(**args, location="steam_userdata")
+            preview = toolkit.service.preview_sqlite_change(
+                **args, location=second.location, new_value="75", expected_current="50",
+            )
+            self.assertEqual(preview.path, second.path / "slot.DB")
+            result = toolkit.service.apply_sqlite_change(
+                **args, location=second.location, new_value="75", expected_current="50",
+            )
+            self.assertTrue(result.success)
+            self.assertTrue(result.backup_path.is_file())
+            self.assertEqual(toolkit.service.read_sqlite_field(**args, location=first.location), 50)
+            self.assertEqual(toolkit.service.read_sqlite_field(**args, location=second.location), 75)
 
     def test_builds_game_toolkit_with_diagnostics_and_experience(self) -> None:
         """检查工具数量、诊断命令和经验库文件，并返回空。"""
@@ -348,7 +426,7 @@ class ToolContainerTest(unittest.TestCase):
             self.assertIn("preview_sqlite_change", names)
             self.assertIn("apply_sqlite_change", names)
             self.assertIn("resume_last_scan", names)
-            self.assertEqual(len(toolkit.tools), 27)
+            self.assertIn("find_file_fields", names)
             self.assertTrue((root / "数据" / "经验库.jsonl").exists())
             self.assertTrue((root / "数据" / "经验库.md").exists())
             self.assertTrue((root / "数据" / "经验包").is_dir())

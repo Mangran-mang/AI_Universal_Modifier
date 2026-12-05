@@ -25,5 +25,5 @@ def build_experience_pack_service(
         workspace=workspace,
         identity_provider=GameIdentityInspector(),
         store=JsonExperiencePackStore(data_root / "经验包"),
-        local_experiences=JsonlExperienceRepository(data_root),
+        local_experiences=JsonlExperienceRepository.for_game(data_root, workspace.directory),
     )

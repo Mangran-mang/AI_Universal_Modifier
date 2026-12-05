@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
 
 from universal_modifier.domain.models.modifier import ModifierScalar
@@ -41,6 +42,20 @@ class JsonDocument:
         if not isinstance(value, SCALAR_TYPES):
             raise ValueError(f"{'.'.join(selector)} 不是可以直接修改的数值")
         return value
+
+    def numeric_fields(self) -> Iterator[tuple[tuple[str, ...], int | float]]:
+        """遍历 JSON 对象及数组内的数值字段。"""
+        def walk(node: Any, path: tuple[str, ...]):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    yield from walk(value, (*path, key))
+            elif isinstance(node, list):
+                for index, value in enumerate(node):
+                    yield from walk(value, (*path, str(index)))
+            elif type(node) in (int, float):
+                yield path, node
+
+        yield from walk(self._data, ())
 
     def write(self, selector: tuple[str, ...], value: ModifierScalar) -> None:
         """在内存副本中写入数值，写入后返回空。"""

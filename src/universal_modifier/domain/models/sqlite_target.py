@@ -5,7 +5,7 @@ from pathlib import Path
 
 from universal_modifier.domain.models.file_target import (
     ROOT_INSTALL,
-    ROOT_KIND_NAMES,
+    is_save_location,
 )
 from universal_modifier.domain.models.modifier import ModifierValueType
 
@@ -37,7 +37,7 @@ class SqliteFieldBinding:
             raise ValueError("数据库文件路径不能为空")
         if path.startswith(("/", "\\")) or ".." in path.replace("\\", "/").split("/"):
             raise ValueError("数据库路径必须是所在目录内的相对路径")
-        if self.root != ROOT_INSTALL and self.root not in ROOT_KIND_NAMES:
+        if not is_save_location(self.root):
             raise ValueError(f"不支持的存档位置类别：{self.root}")
         if not self.table.strip():
             raise ValueError("必须指定表名")

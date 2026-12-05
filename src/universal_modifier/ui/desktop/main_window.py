@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
@@ -32,6 +33,14 @@ from universal_modifier.infrastructure.config.model_settings import (
     MODEL_PRESETS,
     ModelSettings,
     ModelSettingsStore,
+)
+from universal_modifier.infrastructure.game.mods.meme_mayhem_gold import (
+    DEFAULT_GOLD,
+    MAX_GOLD,
+    install_gold_mod,
+    read_save_fingerprints,
+    supports_gold_mod,
+    user_data_directory,
 )
 from universal_modifier.domain.models.conversation import MessageRole
 from universal_modifier.domain.models.modifier import (
@@ -53,8 +62,10 @@ from universal_modifier.ui.desktop.pages.game_session_page import GameSessionPag
 from universal_modifier.ui.desktop.panels.chat_panel import ChatPanel
 from universal_modifier.ui.desktop.panels.modifier_panel import ModifierPanel
 from universal_modifier.ui.desktop.panels.workspace_panel import WorkspacePanel
+from universal_modifier.ui.desktop.symbols import symbol
 from universal_modifier.ui.desktop.workers import (
     AgentChatWorker,
+    CampaignGoldWorker,
     ModifierApplyWorker,
     ModifierValidationWorker,
 )
@@ -101,6 +112,7 @@ class MainWindow(QMainWindow):
         self._pack_services: dict[str, ExperiencePackService] = {}
         self._agent_sessions: dict[str, GameAgentSession] = {}
         self._agent_worker: AgentChatWorker | None = None
+        self._campaign_worker: CampaignGoldWorker | None = None
         self._agent_page: GameSessionPage | None = None
         self._agent_input = ""
         self._apply_worker: ModifierApplyWorker | None = None
@@ -115,9 +127,12 @@ class MainWindow(QMainWindow):
         self._lock_timer = QTimer(self)
         self._lock_timer.setInterval(LOCK_REPEAT_INTERVAL_MS)
         self._lock_timer.timeout.connect(self.apply_locked_values)
-        self.setWindowTitle("AI universal_modifier")
-        self.resize(1420, 860)
-        self.setMinimumSize(1160, 720)
+        self.setWindowTitle("AI 万能修改器")
+        self.setWindowIcon(QIcon(symbol("app", 64)))
+        self.setMinimumSize(700, 540)
+        available = self.screen().availableGeometry()
+        self.resize(min(1420, available.width() - 36), min(860, available.height() - 64))
+        self._compact = self.width() < 1040
 
         central = QWidget()
         root_layout = QVBoxLayout(central)
@@ -127,21 +142,23 @@ class MainWindow(QMainWindow):
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(20, 20, 20, 12)
-        content_layout.setSpacing(8)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(1)
+        self.splitter.setChildrenCollapsible(False)
         self.workspace_panel = WorkspacePanel()
         self.session_stack = QStackedWidget()
         self.empty_page = self._create_empty_page()
         self.session_stack.addWidget(self.empty_page)
         self.splitter.addWidget(self.workspace_panel)
         self.splitter.addWidget(self.session_stack)
-        self.splitter.setSizes([290, 1090])
+        self.splitter.setSizes([218, 1200])
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         content_layout.addWidget(self.splitter, 1)
 
-        self.status_label = QLabel("就绪：请从左侧添加一个游戏")
+        self.status_label = QLabel("就绪")
         self.status_label.setObjectName("Status")
         content_layout.addWidget(self.status_label)
         root_layout.addWidget(content, 1)
@@ -152,6 +169,7 @@ class MainWindow(QMainWindow):
         self.workspace_panel.workspace_selected.connect(self.select_workspace)
         self.workspace_panel.rename_requested.connect(self.rename_session)
         self.restore_saved_sessions()
+        self._arrange_panels()
 
     @property
     def current_session(self) -> GameSessionPage | None:
@@ -179,22 +197,30 @@ class MainWindow(QMainWindow):
         """创建顶部品牌和模型设置区域，并返回顶部栏组件。"""
         header = QFrame()
         header.setObjectName("Header")
-        header.setFixedHeight(76)
+        header.setFixedHeight(60)
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(26, 12, 24, 12)
-        layout.setSpacing(12)
+        layout.setContentsMargins(20, 8, 20, 8)
+        layout.setSpacing(10)
 
-        brand_box = QVBoxLayout()
-        brand = QLabel("AI universal_modifier")
+        mark = QLabel()
+        mark.setPixmap(symbol("app", 32))
+        layout.addWidget(mark)
+        brand = QLabel("AI 万能修改器")
         brand.setObjectName("Brand")
-        subtitle = QLabel("让每个人都能制作自己的游戏修改器")
-        subtitle.setObjectName("BrandSubtitle")
-        brand_box.addWidget(brand)
-        brand_box.addWidget(subtitle)
-        layout.addLayout(brand_box)
+        layout.addWidget(brand)
         layout.addStretch(1)
+        self.panel_tabs = QTabBar()
+        self.panel_tabs.setObjectName("PanelTabs")
+        self.panel_tabs.setAccessibleName("工作区视图")
+        self.panel_tabs.setDrawBase(False)
+        self.panel_tabs.setExpanding(False)
+        self.panel_tabs.addTab("对话")
+        self.panel_tabs.addTab("修改器")
+        self.panel_tabs.currentChanged.connect(self._arrange_panels)
+        layout.addWidget(self.panel_tabs, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.pack_button = QPushButton("经验包")
+        self.pack_button = QPushButton("经验库")
+        self.pack_button.setIcon(QIcon(symbol("library", 16)))
         self.pack_button.setObjectName("SettingsButton")
         self.pack_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pack_button.setEnabled(False)
@@ -202,13 +228,30 @@ class MainWindow(QMainWindow):
         self.model_chip = QLabel(self._settings.display_name)
         self.model_chip.setObjectName("ModelChip")
         self.settings_button = QPushButton("模型设置")
+        self.settings_button.setIcon(QIcon(symbol("sliders", 16)))
         self.settings_button.setObjectName("SettingsButton")
         self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.settings_button.clicked.connect(self.open_model_settings)
+        layout.addWidget(self.model_chip, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addSpacing(6)
         layout.addWidget(self.pack_button)
-        layout.addWidget(self.model_chip)
         layout.addWidget(self.settings_button)
         return header
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        compact = event.size().width() < 1040
+        if compact != self._compact:
+            self._compact = compact
+            self._arrange_panels()
+
+    def _arrange_panels(self) -> None:
+        self.model_chip.setVisible(not self._compact)
+        self.panel_tabs.setVisible(self._compact and self.current_session is not None)
+        chat_selected = self.panel_tabs.currentIndex() == 0
+        for _, page in self._sessions.values():
+            page.chat_panel.setVisible(not self._compact or chat_selected)
+            page.modifier_panel.setVisible(not self._compact or not chat_selected)
 
     def _create_empty_page(self) -> QFrame:
         """创建未选择游戏时的中部提示页，并返回页面组件。"""
@@ -217,21 +260,34 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(32, 32, 32, 32)
         layout.addStretch(1)
-        eyebrow = QLabel("02  AI 制作助手")
-        eyebrow.setObjectName("PanelEyebrow")
-        eyebrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title = QLabel("先选择一个游戏")
-        title.setObjectName("EmptyTitle")
+        mark = QLabel()
+        mark.setPixmap(symbol("app", 68))
+        layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignCenter)
+        layout.addSpacing(16)
+        title = QLabel("添加你的第一个游戏")
+        title.setObjectName("WelcomeTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        description = QLabel("从左侧添加游戏后，每个游戏都会拥有自己的对话和修改器。\n切换游戏时，之前的交流仍会保留。")
+        description = QLabel("游戏已启动时可直接选择进程，也可以从安装目录创建会话。")
         description.setObjectName("Muted")
         description.setAlignment(Qt.AlignmentFlag.AlignCenter)
         description.setWordWrap(True)
-        layout.addWidget(eyebrow)
-        layout.addSpacing(8)
         layout.addWidget(title)
         layout.addSpacing(8)
         layout.addWidget(description)
+        layout.addSpacing(16)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        for label, style, handler in (
+            ("选择运行中的游戏", "PrimaryButton", self.choose_process),
+            ("打开游戏文件夹", "SecondaryButton", self.choose_folder),
+        ):
+            button = QPushButton(label)
+            button.setObjectName(style)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(handler)
+            actions.addWidget(button)
+        actions.addStretch()
+        layout.addLayout(actions)
         layout.addStretch(1)
         return page
 
@@ -288,7 +344,20 @@ class MainWindow(QMainWindow):
         page.chat_panel.reset_memory_requested.connect(lambda: self.reset_conversation_memory(page))
         page.modifier_panel.apply_requested.connect(self.apply_modifier_values)
         page.modifier_panel.validation_requested.connect(self.validate_persistent_modifier)
+        page.modifier_panel.effect_reported.connect(
+            lambda effective: self.record_modifier_effect(page, effective)
+        )
         page.modifier_panel.lock_changed.connect(self.handle_lock_changed)
+        if supports_gold_mod(workspace.directory):
+            page.chat_panel.save_compare_action.setVisible(True)
+            page.chat_panel.save_compare_action.triggered.connect(lambda: self.compare_game_saves(page))
+            page.modifier_panel.enable_gold_mod(DEFAULT_GOLD, MAX_GOLD)
+            page.modifier_panel.campaign_gold_requested.connect(
+                lambda amount: self.prepare_campaign_gold(page, amount)
+            )
+            page.modifier_panel.gold_mod_requested.connect(
+                lambda amount: self.prepare_gold_mod(page, amount)
+            )
         page.new_run_requested.connect(self.handle_new_run)
         self._sessions[self.session_key(workspace)] = (workspace, page)
         self._sessions_by_workspace_id[workspace.id] = (workspace, page)
@@ -296,6 +365,77 @@ class MainWindow(QMainWindow):
         self.workspace_panel.add_workspace(workspace)
         self.load_persisted_modifier(page)
         return page
+
+    def compare_game_saves(self, page: GameSessionPage) -> None:
+        """按玩家操作对照普通对局保存前后的本地文件。"""
+        action = page.chat_panel.save_compare_action
+        try:
+            current = read_save_fingerprints(user_data_directory())
+        except (ValueError, OSError) as error:
+            message = f"存档对照未完成：{error}"
+        else:
+            baseline = page.save_baseline
+            if baseline is None:
+                page.save_baseline = current
+                page.save_observation = ""
+                action.setText("对照购买后的存档")
+                message = (
+                    "已记录当前存档。记下普通对局的金币数，买一件商品，等游戏保存后，"
+                    "在「会话操作」中点击「对照购买后的存档」。"
+                )
+            else:
+                changes = []
+                for name in sorted(current.keys() | baseline.keys()):
+                    if name not in baseline:
+                        changes.append(f"{name} 已新增")
+                    elif name not in current:
+                        changes.append(f"{name} 已移除")
+                    elif current[name] != baseline[name]:
+                        changes.append(f"{name} 内容有变化")
+                if changes:
+                    page.save_observation = "；".join(changes)
+                    message = f"本地存档对照：{page.save_observation}。请再核对重新加载后余额能否保留。"
+                    page.save_baseline = None
+                    action.setText("记录普通对局存档")
+                else:
+                    page.save_observation = "两次读取的存档内容相同"
+                    message = page.save_observation + "。等下一个自动保存点，可再次点击对照。"
+        page.chat_panel.add_message(message, is_user=False)
+        page.chat_panel.scroll_to_bottom()
+        self.save_session_page(page)
+
+    def prepare_campaign_gold(self, page: GameSessionPage, amount: int | None) -> None:
+        if self._campaign_worker is not None:
+            return
+        panel = page.modifier_panel
+        panel.gold_mod_card.setEnabled(False)
+        panel.gold_mod_help.setText("正在核对游戏资源……")
+        worker = CampaignGoldWorker(page.workspace.directory, amount, self)
+        self._campaign_worker = worker
+
+        def finished() -> None:
+            panel.gold_mod_card.setEnabled(True)
+            panel.gold_mod_help.setText(worker.message)
+            page.chat_panel.add_message(worker.message, is_user=False)
+            self.save_session_page(page)
+            self._campaign_worker = None
+            worker.deleteLater()
+
+        worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
+        worker.start()
+
+    def prepare_gold_mod(self, page: GameSessionPage, amount: int) -> None:
+        """将金币设置交给游戏自己的模组加载器。"""
+        panel = page.modifier_panel
+        try:
+            install_gold_mod(page.workspace.directory, amount)
+        except (OSError, RuntimeError, ValueError) as error:
+            panel.gold_mod_help.setText(f"生成失败：{error}")
+            return
+        panel.gold_mod_help.setText(
+            f"已生成，金币下限 {amount:,}。首次生成需重启游戏，更新可在主菜单按 Ctrl+F5 重载。"
+            "然后选择「玩MOD」→「金币训练」开局。"
+        )
 
     def load_persisted_modifier(self, page: GameSessionPage) -> None:
         """从本地读取该游戏最近修改器并恢复到右侧，完成后返回空。"""
@@ -383,6 +523,7 @@ class MainWindow(QMainWindow):
         """切换到指定游戏会话并同步左侧选中状态，完成后返回空。"""
         self.current_workspace = workspace
         self.session_stack.setCurrentWidget(page)
+        self._arrange_panels()
         page.chat_panel.scroll_to_bottom()
         self.workspace_panel.select_workspace(workspace.id)
         self.pack_button.setEnabled(True)
@@ -465,7 +606,10 @@ class MainWindow(QMainWindow):
 
         worker = AgentChatWorker(
             session=agent_session,
-            user_input=text,
+            user_input=(
+                f"本次对局最近一次只读存档对照：{page.save_observation}。\n玩家消息：{text}"
+                if page.save_observation else text
+            ),
             settings=self._settings,
             api_key=api_key,
             async_runner=self._async_runner,
@@ -524,7 +668,7 @@ class MainWindow(QMainWindow):
     def handle_new_run(self, page: GameSessionPage) -> None:
         """清空上一局数据并提示用户重新描述目标，完成后返回空。"""
         agent_busy = self._agent_worker is not None
-        apply_busy = self._apply_worker is not None and self._apply_worker.isRunning()
+        apply_busy = self._apply_worker is not None
         if agent_busy or apply_busy:
             page.chat_panel.add_message(
                 "当前还有一个操作正在进行，请等它结束后再切换到新对局。",
@@ -542,6 +686,9 @@ class MainWindow(QMainWindow):
                 return
         latest = None
         session.start_new_run()
+        page.save_baseline = None
+        page.save_observation = ""
+        page.chat_panel.save_compare_action.setText("记录普通对局存档")
         page.context_messages = ()
         lister = getattr(session.toolkit.service, "list_modifiers", None)
         if callable(lister):
@@ -614,7 +761,15 @@ class MainWindow(QMainWindow):
                 )
                 if self.current_session is page:
                     self.status_label.setText("AI 正在继续引导你完成修改器")
+            elif self.current_session is page:
+                self.status_label.setText(f"当前游戏：{page.workspace.name} · 本轮已完成")
         if page is not None:
+            definition = page.modifier_panel.current_definition
+            session = self._agent_sessions.get(page.workspace.id)
+            if definition is not None and session is not None:
+                reader = getattr(session.toolkit.service, "pending_effect_check_id", None)
+                if callable(reader):
+                    page.modifier_panel.show_effect_check(reader(definition.id))
             self.save_session_page(page)
         self._agent_page = None
         self._agent_worker = None
@@ -689,7 +844,7 @@ class MainWindow(QMainWindow):
         if self._validation_worker is not None and self._validation_worker.isRunning():
             page.modifier_panel.set_apply_busy(False, "上一次验证仍在进行，请稍等")
             return
-        if self._apply_worker is not None and self._apply_worker.isRunning():
+        if self._apply_worker is not None:
             page.modifier_panel.set_apply_busy(False, "正在写入游戏，请稍后再验证")
             return
         current_values = self._ask_current_values(definition)
@@ -812,7 +967,7 @@ class MainWindow(QMainWindow):
             if not quiet:
                 page.modifier_panel.set_apply_busy(False, "没有可应用的修改器")
             return
-        if self._apply_worker is not None and self._apply_worker.isRunning():
+        if self._apply_worker is not None:
             if not quiet:
                 page.modifier_panel.set_apply_busy(False, "上一次修改仍在执行，请稍等")
             return
@@ -834,6 +989,8 @@ class MainWindow(QMainWindow):
             field.label for field in definition.fields if field.key in values
         )
         if not quiet:
+            page.modifier_panel.unlock()
+            page.modifier_panel.show_effect_check(None)
             page.modifier_panel.set_apply_busy(True, "正在写入游戏并读回验证……")
         self._apply_quiet = quiet
         worker = ModifierApplyWorker(
@@ -858,6 +1015,25 @@ class MainWindow(QMainWindow):
         self._apply_page = page
         worker.start()
 
+    def record_modifier_effect(self, page: GameSessionPage, effective: bool) -> None:
+        """用玩家在游戏中的观察完成试用。"""
+        panel = page.modifier_panel
+        definition = panel.current_definition
+        check_id = panel.effect_check_id
+        session = self._agent_sessions.get(page.workspace.id)
+        if definition is None or check_id is None or session is None:
+            return
+        try:
+            result = session.toolkit.service.record_modifier_effect(definition.id, check_id, effective)
+        except (ValueError, RuntimeError, OSError) as error:
+            panel.set_apply_busy(False, str(error))
+            return
+        panel.current_definition = result.modifier
+        panel.show_effect_check(None)
+        panel.set_apply_busy(False, result.message)
+        page.chat_panel.add_message(result.message, is_user=False)
+        self.save_session_page(page)
+
     def finish_modifier_apply(self, result: ModificationResult) -> None:
         """显示实际写入结果并恢复修改器按钮，完成后返回空。"""
         page = self._apply_page
@@ -876,13 +1052,16 @@ class MainWindow(QMainWindow):
             self._apply_page = None
             self._apply_worker = None
             return
+        message = result.message
+        status = "写入已读回" if result.success else "修改失败"
+        if result.effect_check_id is not None:
+            message = "已写入并读回。请回到游戏检查实际效果，再点击右侧的确认按钮。"
+            status = "等待确认游戏内效果"
         if page is not None:
-            page.modifier_panel.set_apply_busy(False, result.message)
-            page.chat_panel.add_message(
-                result.message if result.success else f"修改没有成功：{result.message}",
-                is_user=False,
-            )
-        self.status_label.setText("修改成功" if result.success else "修改失败")
+            page.modifier_panel.show_effect_check(result.effect_check_id)
+            page.modifier_panel.set_apply_busy(False, message)
+            page.chat_panel.add_message(message, is_user=False)
+        self.status_label.setText(status)
         if page is not None:
             self.save_session_page(page)
         self._apply_page = None
@@ -934,7 +1113,7 @@ class MainWindow(QMainWindow):
             page.modifier_panel.unlock()
             self._lock_timer.stop()
             return
-        if self._apply_worker is not None and self._apply_worker.isRunning():
+        if self._apply_worker is not None:
             return
         try:
             values = page.modifier_panel.collect_values()
@@ -947,6 +1126,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """保存全部会话并等待后台线程结束，完成后返回空。"""
+        if self._campaign_worker is not None and self._campaign_worker.isRunning():
+            self.status_label.setText("正在核对游戏资源，完成后可关闭窗口")
+            event.ignore()
+            return
         self._stop_token_drain()
         self._lock_timer.stop()
         active_page = self.current_session

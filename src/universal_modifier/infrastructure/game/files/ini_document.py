@@ -1,6 +1,7 @@
 """按行编辑 INI 配置，只替换目标键的值，保留注释和其余格式。"""
 
 import re
+from collections.abc import Iterator
 
 from universal_modifier.domain.models.modifier import ModifierScalar
 
@@ -27,6 +28,34 @@ class IniDocument:
         if index is None:
             raise ValueError(self._missing_message(section, key))
         return self._value_text(self._current_line(index))
+
+    def numeric_fields(self) -> Iterator[tuple[tuple[str, ...], int | float]]:
+        """按顺序遍历可通过现有选择器读取的 INI 数值。"""
+        section = ""
+        seen: set[tuple[str, str]] = set()
+        for index in range(len(self._lines)):
+            line = self._current_line(index).strip()
+            if not line or line.startswith(COMMENT_MARKS):
+                continue
+            match = SECTION_PATTERN.match(line)
+            if match:
+                section = match.group("name").strip()
+                continue
+            key, separator, _ = line.partition("=")
+            key = key.strip()
+            identity = (section, key.casefold())
+            if not separator or not key or identity in seen:
+                continue
+            seen.add(identity)
+            value = self._value_text(line)
+            try:
+                number: int | float = int(value)
+            except ValueError:
+                try:
+                    number = float(value)
+                except ValueError:
+                    continue
+            yield (section, key) if section else (key,), number
 
     def write(self, selector: tuple[str, ...], value: ModifierScalar) -> None:
         """替换目标键的值，保留键名大小写和行内注释，完成后返回空。"""

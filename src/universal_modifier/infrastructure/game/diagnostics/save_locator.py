@@ -4,16 +4,14 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+from universal_modifier.domain.models.file_target import SAVE_FILE_SUFFIXES
+
 from universal_modifier.domain.models.game_profile import (
     SaveCandidate,
     SaveLocationKind,
 )
 from universal_modifier.domain.models.workspace import GameWorkspace
 
-# 只有这些后缀才可能被文本编辑器直接修改；.sav / .dat 通常是二进制，不列入。
-EDITABLE_SUFFIXES = frozenset(
-    {".json", ".ini", ".cfg", ".conf", ".properties", ".xml", ".txt"}
-)
 MAX_ENTRIES_PER_DIRECTORY = 1500
 MAX_CANDIDATES_PER_KIND = 4
 MAX_WALK_DEPTH = 2
@@ -179,7 +177,7 @@ def _describe(kind: SaveLocationKind, directory: Path) -> SaveCandidate:
         if len(samples) < MAX_SAMPLE_FILES:
             samples.append(relative)
         if (
-            file_path.suffix.casefold() in EDITABLE_SUFFIXES
+            file_path.suffix.casefold() in SAVE_FILE_SUFFIXES
             and len(editable) < MAX_EDITABLE_FILES
         ):
             editable.append(relative)

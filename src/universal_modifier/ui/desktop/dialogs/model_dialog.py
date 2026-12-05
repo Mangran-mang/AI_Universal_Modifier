@@ -42,25 +42,24 @@ class ModelSettingsDialog(QDialog):
         """构建模型、接口地址和密钥表单，初始化后返回空。"""
         super().__init__(parent)
         self._api_keys = dict(api_keys or {})
+        self._form_drafts: dict[str, tuple[str, str, str]] = {}
+        self._active_preset_id: str | None = None
         self._api_key_skipped = False
         self._manifest_reader = manifest_reader
         self._data_directory_text = data_directory_text
         self.setWindowTitle("模型设置")
         self.setMinimumWidth(520)
-        self.setMinimumHeight(650)
+        self.setMinimumHeight(510)
         self.setModal(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 26, 28, 22)
         layout.setSpacing(9)
 
-        eyebrow = QLabel("首次设置" if first_launch else "AI 模型设置")
-        eyebrow.setObjectName("PanelEyebrow")
         title = QLabel("欢迎使用 AI 万能修改器" if first_launch else "选择模型")
         title.setObjectName("PanelTitle")
         description = QLabel("可选择预设，也可选择“自定义模型”填写自己的模型标识、接口地址和 API Key。")
         description.setObjectName("Description")
         description.setWordWrap(True)
-        layout.addWidget(eyebrow)
         layout.addWidget(title)
         layout.addWidget(description)
         layout.addSpacing(4)
@@ -169,11 +168,20 @@ class ModelSettingsDialog(QDialog):
         preset = self.model_combo.currentData()
         if not isinstance(preset, ModelPreset):
             return
+        if self._active_preset_id is not None:
+            self._form_drafts[self._active_preset_id] = (
+                self.model_id_input.text(), self.base_url_input.text(), self.api_key_input.text()
+            )
+        self._active_preset_id = preset.preset_id
+        model_name, base_url, api_key = self._form_drafts.get(
+            preset.preset_id,
+            (preset.model_name, preset.base_url, self._api_keys.get(preset.preset_id, "")),
+        )
         self.model_detail.setText(preset.description)
-        self.model_id_input.setText(preset.model_name)
+        self.model_id_input.setText(model_name)
         self.model_id_input.setReadOnly(not preset.is_custom)
-        self.base_url_input.setText(preset.base_url)
-        self.api_key_input.setText(self._api_keys.get(preset.preset_id, ""))
+        self.base_url_input.setText(base_url)
+        self.api_key_input.setText(api_key)
         self.key_error.clear()
         if preset.is_custom:
             self.model_id_input.setFocus()

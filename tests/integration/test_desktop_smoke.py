@@ -1,8 +1,11 @@
 """桌面窗口的离屏交互冒烟测试。"""
 
 import os
+import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,7 +13,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
 from universal_modifier.application.services.game_selection_service import GameSelectionService
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
@@ -18,13 +21,15 @@ from universal_modifier.infrastructure.persistence.sessions.session_repository i
 from universal_modifier.infrastructure.config.model_settings import MODEL_PRESETS, ModelSettings, ModelSettingsStore
 from universal_modifier.domain.models.game_process import GameProcess
 from universal_modifier.domain.models.modifier import (
+    EffectStatus,
     ModifierDefinition,
     ModifierField,
     ModifierValueType,
     PersistenceStatus,
 )
-from universal_modifier.domain.ports.modifier import ModificationResult
+from universal_modifier.domain.ports.modifier import ModificationResult, ModifierValidationResult
 from universal_modifier.infrastructure.agent.runtime.game_agent import AgentTurnResult
+from universal_modifier.infrastructure.game.mods.meme_mayhem_gold import MOD_FOLDER, install_gold_mod
 from universal_modifier.ui.desktop.dialogs.model_dialog import ModelSettingsDialog
 from universal_modifier.ui.desktop.dialogs.session_details_dialog import SessionDetailsDialog
 from universal_modifier.bootstrap.experience_pack_container import build_experience_pack_service
@@ -63,11 +68,17 @@ class FakeApplyService:
     def __init__(self) -> None:
         """创建空写入记录，初始化后返回空。"""
         self.applied_values: list[dict] = []
+        self.reviews: list[tuple[str, str, bool]] = []
 
     async def apply_modifier(self, modifier_id: str, values, **_kwargs) -> ModificationResult:
         """记录修改值并返回成功结果。"""
         self.applied_values.append(dict(values))
-        return ModificationResult(success=True, message="已成功修改并验证 1 个内存地址")
+        return ModificationResult(success=True, message="已写入并读回", effect_check_id="test-review")
+
+    def record_modifier_effect(self, modifier_id, check_id, effective) -> ModifierValidationResult:
+        self.reviews.append((modifier_id, check_id, effective))
+        updated = replace(self.definition, effect_status=EffectStatus.CONFIRMED)
+        return ModifierValidationResult(effective, "已确认游戏内生效", updated)
 
 
 class FakeAgentSession:
@@ -112,6 +123,7 @@ class FakeAgentSession:
                 ),
             ),
         )
+        self.toolkit.service.definition = modifier
         return AgentTurnResult(reply=f"已收到：{user_input}", modifier=modifier)
 
 
@@ -251,6 +263,75 @@ class DesktopSmokeTest(unittest.TestCase):
         self.assertIn("API Key", window.modifier_panel.pending_text.text())
         window.close()
 
+    def test_meme_mayhem_gold_mod_is_generated_and_updated_without_api_key(self) -> None:
+        self.api_keys.keys.clear()
+        root = Path(self.temporary_directory.name)
+        game = root / "Meme Mayhem"
+        app_data = game / "Meme Mayhem_Data"
+        app_data.mkdir(parents=True)
+        (game / "Meme Mayhem.exe").touch()
+        (app_data / "app.info").write_text("Cr3 Studio\nMeme Mayhem\n", encoding="utf-8")
+        mods = root / "Mods"
+        window = MainWindow(
+            self.store,
+            self.service,
+            self.settings,
+            self.api_keys,
+            build_experience_pack_service,
+            fake_agent_factory,
+        )
+        self.addCleanup(window.close)
+        window.activate_workspace(self.service.select_directory(game))
+        panel = window.modifier_panel
+        self.assertFalse(panel.gold_mod_card.isHidden())
+        trigger = mods / MOD_FOLDER / "additions/scripts/Trigger.lua.txt"
+
+        def install_for_test(directory, amount):
+            return install_gold_mod(directory, amount, mods_directory=mods)
+
+        with patch("universal_modifier.ui.desktop.main_window.install_gold_mod", install_for_test):
+            panel.gold_mod_amount.setValue(6789)
+            panel.gold_mod_action.trigger()
+            self.assertIn("local gold_target = 6789", trigger.read_text(encoding="utf-8"))
+            self.assertIn("玩MOD", panel.gold_mod_help.text())
+            panel.gold_mod_amount.setValue(2345)
+            panel.gold_mod_action.trigger()
+            self.assertIn("local gold_target = 2345", trigger.read_text(encoding="utf-8"))
+            self.assertIsNone(window._agent_worker)
+
+    def test_compare_local_run_with_changed_database_and_unchanged_file(self) -> None:
+        root = Path(self.temporary_directory.name)
+        game = root / "Meme Mayhem"
+        app_data = game / "Meme Mayhem_Data"
+        app_data.mkdir(parents=True)
+        (app_data / "app.info").write_text("Cr3 Studio\nMeme Mayhem", encoding="utf-8")
+        (game / "Meme Mayhem.exe").touch()
+        window = MainWindow(
+            self.store, self.service, self.settings, self.api_keys,
+            build_experience_pack_service, fake_agent_factory,
+        )
+        self.addCleanup(window.close)
+        window.activate_workspace(self.service.select_directory(game))
+        action = window.chat_panel.save_compare_action
+        self.assertTrue(action.isVisible())
+        with patch("universal_modifier.ui.desktop.main_window.user_data_directory", return_value=root):
+            action.trigger()
+            self.assertIsNone(window.current_session.save_baseline)
+            (root / "save.dat").write_bytes(b"original")
+            with closing(sqlite3.connect(root / "database.dat")) as db:
+                db.execute("CREATE TABLE FileData(Name TEXT PRIMARY KEY, Data BLOB)")
+                db.execute("INSERT INTO FileData VALUES ('save.dat', x'01')")
+                db.commit()
+                action.trigger()
+                action.trigger()
+                self.assertIn("相同", window.current_session.save_observation)
+                db.execute("UPDATE FileData SET Data = x'02'")
+                db.commit()
+                action.trigger()
+        self.assertEqual(window.current_session.save_observation, "database.dat 中的 save.dat 内容有变化")
+        self.assertIsNone(window.current_session.save_baseline)
+        self.assertIn("记录", action.text())
+
     def test_right_panel_applies_values_asynchronously(self) -> None:
         """检查右侧输入在后台提交到真实应用服务，并返回空。"""
         window = MainWindow(
@@ -273,7 +354,16 @@ class DesktopSmokeTest(unittest.TestCase):
         apply_service = window._agent_sessions[workspace.id].toolkit.service
         self.assertEqual(apply_service.applied_values, [{"gold": 8888}])
         self.assertTrue(page.modifier_panel.apply_button.isEnabled())
-        self.assertIn("成功", page.modifier_panel.status_label.text())
+        self.assertIn("检查实际效果", page.modifier_panel.status_label.text())
+        self.assertFalse(page.modifier_panel.lock_button.isEnabled())
+        confirm = next(
+            button for button in page.modifier_panel.effect_check.findChildren(QPushButton)
+            if button.text() == "游戏内已生效"
+        )
+        confirm.click()
+        self.assertEqual(apply_service.reviews, [(page.modifier_panel.current_definition.id, "test-review", True)])
+        self.assertTrue(page.modifier_panel.lock_button.isEnabled())
+        self.assertTrue(page.modifier_panel.effect_check.isHidden())
         window.close()
 
     def test_new_run_invalidates_modifier_and_agent_state(self) -> None:
@@ -342,7 +432,7 @@ class DesktopSmokeTest(unittest.TestCase):
             ("我想修改金币", True),
             ("已收到：我想修改金币", False),
         ])
-        second_window.chat_panel.reset_memory_button.click()
+        second_window.chat_panel.reset_memory_action.trigger()
         self.assertEqual(session.restored_messages, [])
         second_window.close()
         saved = archive.load_sessions()[0]
@@ -389,6 +479,70 @@ class DesktopSmokeTest(unittest.TestCase):
         self.assertEqual(content.toPlainText(), long_text)
         self.assertGreater(content.height(), content.fontMetrics().height() * 2)
         self.assertEqual(bar.value(), bar.maximum())
+
+    def test_reading_history_during_stream_and_drafting_next_message(self) -> None:
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        panel.resize(480, 520)
+        panel.restore_messages([("历史消息" * 24, False)] * 32)
+        panel.show()
+        QTest.qWait(30)
+        panel.set_busy(True)
+        panel.input.setPlainText("下一条问题")
+        panel.input.submitted.emit()
+        self.assertEqual(panel.input.toPlainText(), "下一条问题")
+        self.assertFalse(panel.send_button.isEnabled())
+
+        bar = panel.scroll_area.verticalScrollBar()
+        bar.setValue(0)
+        panel.append_stream("新回复" * 100)
+        QTest.qWait(100)
+        panel.finish_stream()
+        self.assertEqual(bar.value(), 0)
+        self.assertTrue(panel.latest_button.isVisible())
+        panel.latest_button.click()
+        self.assertEqual(bar.value(), bar.maximum())
+        panel.set_busy(False)
+        self.assertTrue(panel.send_button.isEnabled())
+        panel.send_button.click()
+        self.assertEqual(panel.history_snapshot()[-1], ("下一条问题", True))
+        self.assertFalse(panel.send_button.isEnabled())
+
+    def test_model_drafts_survive_preset_switches(self) -> None:
+        dialog = ModelSettingsDialog(current=self.settings)
+        self.addCleanup(dialog.close)
+        custom_index = dialog.model_combo.findText("自定义模型")
+        dialog.model_combo.setCurrentIndex(custom_index)
+        dialog.model_id_input.setText("local-model")
+        dialog.base_url_input.setText("http://localhost:8080/v1")
+        dialog.api_key_input.setText("test-custom")
+        dialog.model_combo.setCurrentIndex(0)
+        self.assertEqual(dialog.api_key_input.text(), "")
+        dialog.model_combo.setCurrentIndex(custom_index)
+        self.assertEqual(dialog.selected_settings().model_name, "local-model")
+        self.assertEqual(dialog.selected_settings().base_url, "http://localhost:8080/v1")
+        self.assertEqual(dialog.selected_api_key(), "test-custom")
+
+    def test_narrow_window_switches_panels_and_preserves_draft(self) -> None:
+        window = MainWindow(self.store, self.service, self.settings, self.api_keys,
+                            build_experience_pack_service, fake_agent_factory)
+        self.addCleanup(window.close)
+        window.activate_workspace(self.service.select_directory(self.temporary_directory.name))
+        window.resize(740, 600)
+        window.show()
+        QTest.qWait(60)
+        self.assertTrue(window.panel_tabs.isVisible())
+        self.assertTrue(window.chat_panel.isVisible())
+        window.chat_panel.input.setPlainText("测试草稿")
+        window.panel_tabs.setCurrentIndex(1)
+        self.assertTrue(window.modifier_panel.isVisible())
+        self.assertFalse(window.chat_panel.isVisible())
+        window.resize(1240, 760)
+        QTest.qWait(60)
+        self.assertFalse(window.panel_tabs.isVisible())
+        self.assertTrue(window.modifier_panel.isVisible())
+        self.assertTrue(window.chat_panel.isVisible())
+        self.assertEqual(window.chat_panel.input.toPlainText(), "测试草稿")
 
     def test_games_have_independent_sessions(self) -> None:
         """检查不同游戏对话隔离且同一游戏不重复建会话，并返回空。"""

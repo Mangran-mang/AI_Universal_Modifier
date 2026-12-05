@@ -1,13 +1,16 @@
 """供 AI 工具调用的游戏扫描、修改器生成和应用服务。"""
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from collections import Counter
 import math
+from threading import Lock
 from typing import Mapping
 
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
 )
 from universal_modifier.application.services.route_planner import plan_route
+from universal_modifier.domain.models.common import new_id
 from universal_modifier.domain.models.audit import WriteChannel
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodKind, MethodScope
 from universal_modifier.domain.models.failure_memory import FailureCause, FailureRecord
@@ -31,6 +34,7 @@ from universal_modifier.domain.models.memory_scan import (
     parse_memory_value,
 )
 from universal_modifier.domain.models.modifier import (
+    EffectStatus,
     ModifierBinding,
     ModifierDefinition,
     ModifierField,
@@ -64,7 +68,7 @@ from universal_modifier.domain.ports.modifier import (
     ModifierValidationResult,
 )
 
-MAX_BINDING_ADDRESSES = 10
+MAX_BINDING_ADDRESSES = 1
 MAX_SCAN_RESULTS = 200000
 DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
 MAX_POINTER_SCAN_ADDRESSES = 2
@@ -76,6 +80,14 @@ MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024
 SKIPPED_DIRECTORIES = frozenset(
     {".git", "__pycache__", "node_modules", ".venv", "cache", "temp"}
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _EffectCheck:
+    process: tuple[int | None, float | None]
+    intent: str
+    id: str = field(default_factory=new_id)
+    ready: bool = False
 
 
 def modifier_type_for(memory_type: MemoryValueType) -> ModifierValueType:
@@ -139,6 +151,8 @@ class GameToolService:
         self._support_report: GameSupportReport | None = None
         self._profile: GameProfile | None = None
         self._route_plan: RoutePlan | None = None
+        self._effect_checks: dict[str, _EffectCheck] = {}
+        self._effect_lock = Lock()
 
     def game_support(self) -> GameSupportReport:
         """判断当前游戏是否属于支持范围，返回可行性结论。"""
@@ -169,9 +183,13 @@ class GameToolService:
         saves = self._saves.find(self.workspace) if self._saves is not None else ()
         if self._files is not None and saves:
             # 只把侦察到的存档目录登记为可写根，写入时仍然逐次核对归属。
-            self._files.register_save_roots(
-                {item.kind.value: item.path for item in reversed(saves)}
+            counts = Counter(item.kind for item in saves)
+            roots = {item.location: item.path for item in saves}
+            # 老会话用类别作为位置。只有类别唯一时才能确定它指向哪份存档。
+            roots.update(
+                {item.kind.value: item.path for item in saves if counts[item.kind] == 1}
             )
+            self._files.register_save_roots(roots)
         self._profile = GameProfile(
             name=self.workspace.name,
             engine=identity.engine if identity is not None else "未知",
@@ -316,12 +334,30 @@ class GameToolService:
             raise ToolError(
                 ToolStatus.AMBIGUOUS,
                 f"候选地址还有 {len(session.candidates)} 个，超过单字段上限 {MAX_BINDING_ADDRESSES}",
-                "请让玩家再改变一次这个数值，用新值继续筛选到上限以内",
+                "请让玩家照常改变一次数值，继续筛选到唯一候选",
             )
         key = field_key.strip()
         field_label = label.strip()
         if not key or not field_label:
             raise ValueError("字段标识和显示名称不能为空")
+
+        address = session.candidates[0].address
+        for previous in self.list_modifiers():
+            if (
+                previous.effect_status is EffectStatus.INEFFECTIVE
+                and previous.process_id == status.process_id
+                and previous.process_created_at == status.process_created_at
+                and any(item.key == key or item.label == field_label for item in previous.fields)
+                and any(
+                    binding.memory_type is session.value_type and address in binding.addresses
+                    for binding in previous.bindings
+                )
+            ):
+                raise ToolError(
+                    ToolStatus.NEED_OBSERVATION,
+                    "这个候选已经试过，游戏内无效果",
+                    "请换一种现有路线或重新定位，避免再次写入同一个候选",
+                )
 
         field = ModifierField(
             key=key,
@@ -427,6 +463,8 @@ class GameToolService:
 
     def start_new_run(self) -> tuple[int, int]:
         """清除上一局的临时数据并保留可验证规则，返回扫描和临时修改器数量。"""
+        with self._effect_lock:
+            self._effect_checks.clear()
         cleared_scans = self._scan_sessions.clear_for_workspace(self.workspace.id)
         cleared_modifiers = self._modifiers.reset_for_new_run(self.workspace.id)
         return cleared_scans, cleared_modifiers
@@ -470,6 +508,21 @@ class GameToolService:
                 break
         results.sort(key=lambda item: item[1])
         return tuple(results[:limit])
+
+    def find_file_fields(
+        self, relative_path: str, file_format: str, current_value: str, location: str = ROOT_INSTALL,
+    ) -> tuple[tuple[str, ModifierValueType], ...]:
+        """从已限定位置中的一个明文文件寻找与画面相同的数值。"""
+        parsed_format = FileFormat(file_format.strip().casefold())
+        try:
+            number: int | float = int(current_value)
+        except ValueError:
+            number = float(current_value)
+        if isinstance(number, float) and not math.isfinite(number):
+            raise ValueError("请输入有限的当前数值")
+        return self._require_files().find_numeric_fields(
+            relative_path, parsed_format, number, location.strip().casefold() or ROOT_INSTALL,
+        )
 
     def read_file_field(
         self,
@@ -768,33 +821,101 @@ class GameToolService:
         success_reason: str = "",
         quiet: bool = False,
     ) -> ModificationResult:
-        """应用用户数值并在成功后记录经验，返回实际修改结果。
-
-        quiet 用于「锁定数值」的周期重写：不写审计、不记经验，
-        避免每秒数条记录把日志和经验库刷满。
-        """
+        """应用用户数值，首次读回后等待玩家验证游戏内效果。"""
         definition = self._modifiers.get(modifier_id)
         if definition is None:
             raise ValueError("找不到这个修改器")
         if definition.workspace_id != self.workspace.id:
             raise ValueError("这个修改器不属于当前游戏")
+        if definition.effect_status is EffectStatus.INEFFECTIVE:
+            raise ValueError("这个候选已确认无效果，请重新定位")
+        if any(
+            max(len(binding.addresses), len(binding.candidates)) > 1
+            for binding in definition.bindings if binding.field_key in values
+        ):
+            raise ValueError("这个修改项还存在多个候选，请重新筛选到唯一候选")
+        needs_check = definition.effect_status is EffectStatus.UNVERIFIED
+        if quiet and needs_check:
+            raise ValueError("请先确认游戏内效果，再使用锁定")
         definition.validate_partial_values(values)
-        result = await self._engine.apply(
-            self.workspace,
-            definition,
-            values,
-            WriteChannel.AI_TOOL,
-            record_audit=not quiet,
-        )
-        if result.success and not quiet:
-            try:
-                self._record_success(definition, intent, success_reason, result)
-            except (OSError, RuntimeError) as error:
-                return replace(
-                    result,
-                    message=f"{result.message}，但成功经验记录失败：{error}",
-                )
+        check = None
+        if needs_check:
+            status = self.game_status()
+            check = _EffectCheck((status.process_id, status.process_created_at), intent)
+            with self._effect_lock:
+                previous = self._effect_checks.get(modifier_id)
+                if previous is not None and not previous.ready:
+                    raise ValueError("同一个修改项正在试用，请稍后再试")
+                self._effect_checks[modifier_id] = check
+        result = None
+        try:
+            result = await self._engine.apply(
+                self.workspace,
+                definition,
+                values,
+                WriteChannel.AI_TOOL,
+                record_audit=not quiet,
+            )
+        finally:
+            if check is not None:
+                with self._effect_lock:
+                    if self._effect_checks.get(modifier_id) is check:
+                        if result is not None and result.success:
+                            self._effect_checks[modifier_id] = replace(check, ready=True)
+                            result = replace(result, effect_check_id=check.id)
+                        else:
+                            self._effect_checks.pop(modifier_id)
         return result
+
+    def pending_effect_check_id(self, modifier_id: str) -> str | None:
+        """读取当前可供玩家确认的试用标识。"""
+        with self._effect_lock:
+            check = self._effect_checks.get(modifier_id)
+            return check.id if check is not None and check.ready else None
+
+    def record_modifier_effect(
+        self, modifier_id: str, check_id: str, effective: bool,
+    ) -> ModifierValidationResult:
+        """保存玩家对实际游戏效果的确认，防止重复确认旧写入。"""
+        status = self.game_status()
+        with self._effect_lock:
+            check = self._effect_checks.get(modifier_id)
+            if check is None or not check.ready or check.id != check_id:
+                raise ValueError("这次试用记录已经过期，请重新试用")
+            if not status.running or check.process != (status.process_id, status.process_created_at):
+                self._effect_checks.pop(modifier_id)
+                raise ValueError("游戏已退出或切换进程，请重新试用")
+            definition = self._modifiers.get(modifier_id)
+            if definition is None or definition.workspace_id != self.workspace.id:
+                raise ValueError("找不到当前游戏的修改器")
+            updated = replace(
+                definition,
+                effect_status=EffectStatus.CONFIRMED if effective else EffectStatus.INEFFECTIVE,
+            )
+            self._modifiers.save(updated)
+            self._effect_checks.pop(modifier_id)
+
+        message = "已确认游戏内生效" if effective else "已记录本次试用无效果，请继续查找其他候选"
+        if effective:
+            try:
+                self._record_success(updated, check.intent)
+            except (OSError, RuntimeError):
+                message += "，经验库保存失败"
+        elif self._failures is not None:
+            try:
+                self._failures.save(FailureRecord(
+                    game_key=self._game_key(),
+                    game_name=self.workspace.name,
+                    engine=status.engine,
+                    cause=FailureCause.NO_GAME_EFFECT,
+                    summary=f"「{definition.name}」的候选写入后能读回，玩家实测游戏内无效果。",
+                    attempted=("筛选到唯一候选后试用，并由玩家验证实际操作",),
+                    executable_sha256=status.executable_sha256,
+                    source="user_confirmed",
+                ))
+            except (OSError, RuntimeError, ValueError):
+                message += "，失败经验保存失败"
+        return ModifierValidationResult(effective, message, updated)
 
     async def validate_persistent_modifier(
         self,
@@ -966,12 +1087,13 @@ class GameToolService:
         limit: int = 8,
     ) -> list[ExperienceRecord]:
         """检索当前游戏特例和通用方法，返回经验列表。"""
-        return self._experiences.search(
+        records = self._experiences.search(
             game_key=self._game_key(),
             query=query,
             include_general=include_general,
             limit=limit,
         )
+        return [item for item in records if "写入用户数值后逐个读回验证" not in item.steps]
 
     def remember_failure(
         self,
@@ -1040,8 +1162,6 @@ class GameToolService:
         self,
         definition: ModifierDefinition,
         intent: str,
-        success_reason: str,
-        result: ModificationResult,
     ) -> None:
         """把一次成功修改的步骤和原因写入经验库，完成后返回空。"""
         address_count = sum(len(binding.addresses) for binding in definition.bindings)
@@ -1058,13 +1178,12 @@ class GameToolService:
                 f"定位并确认游戏进程 {definition.process_id} 正在运行",
                 f"扫描数值类型 {memory_types}，筛选到 {address_count} 个候选地址",
                 f"生成修改器“{definition.name}”并绑定这些地址",
-                "写入用户数值后逐个读回验证",
+                "写入用户数值并由玩家检查实际游戏行为",
             ),
-            why_success=success_reason.strip()
-            or "内存地址写入成功且读回验证全部一致",
+            why_success="筛选到单个候选，写入后由玩家确认游戏内实际生效",
             tags=("内存扫描", memory_types),
-            evidence=result.message,
-            source="agent" if success_reason.strip() else "auto",
+            evidence="玩家从修改器面板确认游戏内效果",
+            source="user_confirmed",
         )
         self._experiences.save(record)
 

@@ -25,7 +25,7 @@ ANTICHEAT_MARKERS = (
     "anticheatsdk",
 )
 
-# 出现这些文件说明游戏接了推送、云存档或第三方后端，数值通常在服务器端。
+# 这些文件只标记安装包携带的服务组件。
 # 注意：UnityServicesProjectConfiguration.json 只代表装了基础云服务包，
 # 单机游戏也常带，所以单独判断里面的包名，不直接当成联网证据。
 ONLINE_FILE_MARKERS = (
@@ -101,9 +101,7 @@ def inspect_game_directory(directory: Path) -> GameSupportReport:
         return GameSupportReport(
             verdict=SupportVerdict.ONLINE_SUSPECTED,
             reasons=(
-                "游戏接入了内购或云服务，货币和进度大概率由服务器保管",
-                "即使改动本机显示值，也会在下次同步时被服务器覆盖",
-                "本工具只修改本地单机数据；如果这个数值确实是纯本地的，可以继续尝试",
+                "检测依据为安装文件，当前目标的存储位置仍需实测",
             ),
             markers=tuple(sorted(set(online))),
         )

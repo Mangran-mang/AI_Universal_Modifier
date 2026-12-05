@@ -1,18 +1,59 @@
 """左侧游戏会话选择面板。"""
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtCore import QFileInfo, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
 from PySide6.QtWidgets import (
     QFrame,
+    QFileIconProvider,
+    QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
 
 from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.ui.desktop.symbols import symbol
+
+
+class SessionDelegate(QStyledItemDelegate):
+    """用标题与副标题区分游戏名和会话来源。"""
+
+    def paint(self, painter, option, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = option.rect.adjusted(1, 1, -1, -1)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            focus = bool(option.state & QStyle.StateFlag.State_HasFocus)
+            painter.setPen(QColor("#85acd4") if focus else Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#dfe8f5" if selected else "#e9e9ed"))
+            painter.drawRoundedRect(rect, 9, 9)
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        icon_rect = QRect(rect.x() + 10, rect.center().y() - 13, 26, 26)
+        icon.paint(painter, icon_rect)
+        left = icon_rect.right() + 10
+        width = max(0, rect.right() - left - 7)
+        title, _, source = index.data().rpartition("\n")
+        for value, size, weight, y, height, color in (
+            (title, 14, QFont.Weight.DemiBold, 5, 22, "#222c39"),
+            (source, 11, QFont.Weight.Normal, 27, 18, "#586575"),
+        ):
+            font = QFont(option.font)
+            font.setPixelSize(size)
+            font.setWeight(weight)
+            painter.setFont(font)
+            painter.setPen(QColor(color))
+            label = QFontMetrics(font).elidedText(value, Qt.TextElideMode.ElideRight, width)
+            painter.drawText(QRect(left, rect.top() + y, width, height),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+        painter.restore()
 
 
 class WorkspacePanel(QFrame):
@@ -26,55 +67,51 @@ class WorkspacePanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         """构建游戏列表和添加按钮，初始化后返回空。"""
         super().__init__(parent)
-        self.setObjectName("Panel")
-        self.setMinimumWidth(250)
+        self.setObjectName("Sidebar")
+        self.setMinimumWidth(180)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 22, 20, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 19, 12, 14)
+        layout.setSpacing(14)
 
-        eyebrow = QLabel("01  游戏会话")
-        eyebrow.setObjectName("PanelEyebrow")
         title = QLabel("我的游戏")
-        title.setObjectName("PanelTitle")
-        description = QLabel("每个游戏拥有独立对话和修改器，选择后在中部继续交流。")
-        description.setObjectName("Description")
-        description.setWordWrap(True)
-        layout.addWidget(eyebrow)
-        layout.addWidget(title)
-        layout.addWidget(description)
-
-        self.add_button = QPushButton("+  添加游戏")
-        self.add_button.setObjectName("PrimaryButton")
+        title.setObjectName("SidebarTitle")
+        heading = QHBoxLayout()
+        heading.setContentsMargins(6, 0, 3, 0)
+        heading.addWidget(title, 1)
+        self.add_button = QPushButton("+")
+        self.add_button.setAccessibleName("添加游戏")
+        self.add_button.setToolTip("添加游戏")
+        self.add_button.setObjectName("AddButton")
+        self.add_button.setFixedSize(26, 26)
         self.add_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_button.clicked.connect(self.show_add_menu)
-        layout.addWidget(self.add_button)
+        heading.addWidget(self.add_button)
+        layout.addLayout(heading)
 
-        self.empty_label = QLabel("还没有游戏会话\n\n点击上方按钮添加游戏，\n每个游戏会单独保存对话。")
+        self.empty_label = QLabel("还没有游戏会话")
         self.empty_label.setObjectName("Muted")
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_label.setWordWrap(True)
-        layout.addWidget(self.empty_label)
+        layout.addWidget(self.empty_label, 1)
 
         self.session_list = QListWidget()
         self.session_list.setObjectName("SessionList")
+        self.session_list.setIconSize(QSize(24, 24))
+        self.session_list.setItemDelegate(SessionDelegate(self.session_list))
+        self.session_list.setMouseTracking(True)
         self.session_list.setSpacing(3)
         self.session_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.session_list.itemClicked.connect(self.emit_selected_workspace)
+        self.session_list.currentItemChanged.connect(self.emit_selected_workspace)
         self.session_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.session_list.customContextMenuRequested.connect(self.show_session_menu)
         self.session_list.hide()
         layout.addWidget(self.session_list, 1)
 
-        self.rename_button = QPushButton("重命名当前会话")
-        self.rename_button.setObjectName("SecondaryButton")
+        self.rename_button = QPushButton("重命名会话")
+        self.rename_button.setObjectName("SmallButton")
         self.rename_button.setEnabled(False)
         self.rename_button.clicked.connect(self.request_rename_current)
         layout.addWidget(self.rename_button)
-
-        footer = QLabel("对话分别保存在各自的游戏会话中，不会混在一起。")
-        footer.setObjectName("Muted")
-        footer.setWordWrap(True)
-        layout.addWidget(footer)
 
     def show_add_menu(self) -> None:
         """弹出游戏来源菜单，展示完成后返回空。"""
@@ -103,9 +140,15 @@ class WorkspacePanel(QFrame):
         if self.find_workspace_item(workspace.id) is not None:
             return
         item = QListWidgetItem(self.session_item_text(workspace))
+        executable = workspace.executable_path or workspace.directory / (workspace.directory.name + ".exe")
+        icon = QIcon()
+        info = QFileInfo(str(executable))
+        if info.isFile() and info.size():
+            icon = QFileIconProvider().icon(info)
+        item.setIcon(icon if not icon.isNull() else QIcon(symbol("game", 24, "#4477a6")))
         item.setData(Qt.ItemDataRole.UserRole, workspace.id)
         item.setToolTip(str(workspace.directory))
-        item.setSizeHint(QSize(0, 62))
+        item.setSizeHint(QSize(0, 54))
         self.session_list.addItem(item)
         self.empty_label.hide()
         self.session_list.show()
@@ -157,8 +200,10 @@ class WorkspacePanel(QFrame):
         if isinstance(workspace_id, str):
             self.rename_requested.emit(workspace_id)
 
-    def emit_selected_workspace(self, item: QListWidgetItem) -> None:
-        """读取被点击游戏的标识并发送信号，完成后返回空。"""
+    def emit_selected_workspace(self, item: QListWidgetItem | None) -> None:
+        """鼠标和键盘选择均激活对应的会话。"""
+        if item is None:
+            return
         workspace_id = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(workspace_id, str):
             self.workspace_selected.emit(workspace_id)

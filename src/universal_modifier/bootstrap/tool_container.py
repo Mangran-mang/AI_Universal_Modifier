@@ -75,7 +75,7 @@ def build_game_toolkit(
         WindowsModuleInspector(),
         adapters=build_adapter_registry(memory),
     )
-    experiences = JsonlExperienceRepository(data_root)
+    experiences = JsonlExperienceRepository.for_game(data_root, workspace.directory)
     packs = ExperiencePackService(
         workspace=workspace,
         identity_provider=GameIdentityInspector(),

@@ -7,6 +7,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QFontDatabase
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from universal_modifier.application.services.game_selection_service import GameSelectionService
@@ -47,6 +48,9 @@ class PreviewApiKeyStore:
 
 class PreviewPackService:
     """提供经验包管理窗口的预览数据。"""
+
+    def local_lessons(self):
+        return []
 
     def list_packs(self) -> list[ExperiencePackSummary]:
         """返回两条不同状态的演示经验包。"""
@@ -134,6 +138,7 @@ def main() -> int:
         window.chat_panel.add_message(second_target, is_user=True)
         window.modifier_panel.show_pending(second_target)
         window.activate_workspace(first_workspace)
+        window.resize(1420, 860)
         window.show()
         app.processEvents()
         window.grab().save(str(output / "界面预览.png"))
@@ -150,6 +155,44 @@ def main() -> int:
         window.modifier_panel.show_definition(definition)
         app.processEvents()
         window.grab().save(str(output / "修改器输入预览.png"))
+
+        # 用临时游戏标识预览专用面板，避免依赖机器上的 Steam 安装。
+        game = Path(directory) / "Meme Mayhem"
+        app_data = game / "Meme Mayhem_Data"
+        app_data.mkdir(parents=True)
+        (game / "Meme Mayhem.exe").touch()
+        (app_data / "app.info").write_text("Cr3 Studio\nMeme Mayhem\n", encoding="utf-8")
+        campaign = GameWorkspace("超级键盘侠", None, game)
+        window.activate_workspace(campaign)
+        window.chat_panel.add_message("我想把普通对局的开局金币设成 10,000。", is_user=True)
+        window.chat_panel.add_message(
+            "右侧「普通对局 · 开局金币」可以设置这个数值。保存并退出游戏，"
+            "填写 10,000，点「应用到普通对局」，再启动游戏开一局。角色自带的金币会另外计入。",
+            is_user=False,
+        )
+        window.chat_panel.add_message("这个版本在商店里验证过吗？", is_user=True)
+        window.chat_panel.add_message(
+            "Steam 0.24.47 的实测记录里，第 5 战前有 10,100 金币。"
+            "商店购买「能量回复」花了 45，余额变为 10,055，能量回复从 10 提升到 50。",
+            is_user=False,
+        )
+        window.resize(1240, 760)
+        window.chat_panel.input.setFocus()
+        QTest.qWait(150)
+        window.grab().save(str(output / "工作台预览.png"))
+        window.resize(760, 580)
+        window.panel_tabs.setCurrentIndex(1)
+        QTest.qWait(100)
+        window.grab().save(str(output / "小窗口预览.png"))
+        lessons = ExperiencePackDialog(
+            build_experience_pack_service(campaign, Path(directory) / "preview-data"), campaign.name,
+        )
+        lessons.show()
+        if lessons._load_worker is not None:
+            lessons._load_worker.wait(3000)
+        app.processEvents()
+        lessons.grab().save(str(output / "实测经验预览.png"))
+        lessons.close()
         window.close()
 
     dialog = ModelSettingsDialog(
@@ -186,6 +229,7 @@ def main() -> int:
         "暗黑地牢 2 · 主存档",
     )
     pack_dialog.show()
+    pack_dialog.tabs.setCurrentIndex(1)
     if pack_dialog._load_worker is not None:
         pack_dialog._load_worker.wait(3000)
     app.processEvents()

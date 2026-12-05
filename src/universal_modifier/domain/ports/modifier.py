@@ -14,6 +14,7 @@ class ModificationResult:
 
     success: bool
     message: str
+    effect_check_id: str | None = None
 
 
 class ModifierRepository(Protocol):

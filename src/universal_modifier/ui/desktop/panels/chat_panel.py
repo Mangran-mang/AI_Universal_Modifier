@@ -3,12 +3,13 @@
 from collections.abc import Sequence
 from math import ceil
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent, QTextOption, QWheelEvent
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent, QTextDocument, QTextOption, QWheelEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -55,6 +56,10 @@ class MessageText(QTextEdit):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.document().setDocumentMargin(0)
+        # Qt 会在一次布局中试算多种宽度。测量用文档不能改变屏幕上正文的换行。
+        self._measure = QTextDocument(self)
+        self._measure.setDocumentMargin(0)
+        self._measure.setDefaultTextOption(self.document().defaultTextOption())
         policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
@@ -62,12 +67,13 @@ class MessageText(QTextEdit):
 
     def setPlainText(self, text: str) -> None:
         super().setPlainText(text)
+        self._measure.setPlainText(text)
         self.updateGeometry()
 
     def heightForWidth(self, width: int) -> int:
-        document = self.document()
-        document.setTextWidth(max(1, width))
-        return ceil(document.size().height())
+        self._measure.setDefaultFont(self.font())
+        self._measure.setTextWidth(max(1, width))
+        return ceil(self._measure.size().height()) + 1
 
     def sizeHint(self) -> QSize:
         return QSize(0, self.fontMetrics().height())
@@ -96,29 +102,36 @@ class ChatPanel(QFrame):
         self._history_start = 0
         self._history_expanded = False
         self._follow_latest = True
+        self._busy = False
         self._stream_row: QWidget | None = None
         self._stream_body: MessageText | None = None
         self._stream_text = ""
         self._pending_stream_text = ""
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 16)
+        layout.setContentsMargins(24, 20, 24, 18)
         layout.setSpacing(10)
 
         title = QLabel("AI 制作助手")
-        title.setObjectName("PanelTitle")
+        title.setObjectName("PanelEyebrow")
         self.hint = QLabel("当前游戏的独立会话")
-        self.hint.setObjectName("Description")
+        self.hint.setObjectName("PanelTitle")
         self.hint.setTextFormat(Qt.TextFormat.PlainText)
         self.hint.setWordWrap(True)
         self.game_tip = QLabel()
         self.game_tip.setObjectName("GameTip")
         self.game_tip.setWordWrap(True)
         self.game_tip.hide()
-        self.reset_memory_button = QPushButton("重置 AI 记忆")
-        self.reset_memory_button.setObjectName("SmallButton")
-        self.reset_memory_button.setToolTip("让 AI 忘记此前的对话，聊天记录仍可查看")
-        self.reset_memory_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reset_memory_button.clicked.connect(self.reset_memory_requested.emit)
+        more = QPushButton("•••")
+        more.setObjectName("MoreButton")
+        more.setAccessibleName("会话操作")
+        more.setToolTip("会话操作")
+        menu = QMenu(more)
+        self.save_compare_action = menu.addAction("记录普通对局存档")
+        self.save_compare_action.setVisible(False)
+        self.reset_memory_action = menu.addAction("重置 AI 记忆")
+        self.reset_memory_action.setToolTip("让 AI 忘记此前的对话，聊天记录仍可查看")
+        self.reset_memory_action.triggered.connect(self.reset_memory_requested.emit)
+        more.setMenu(menu)
         self.new_run_button = QPushButton("我开了新一局")
         self.new_run_button.setObjectName("SmallButton")
         self.new_run_button.setToolTip("重开对局后点击，清空上一局记录的数据和修改器")
@@ -126,20 +139,21 @@ class ChatPanel(QFrame):
         self.new_run_button.clicked.connect(self.new_run_requested.emit)
         self.new_run_button.hide()
         header = QHBoxLayout()
-        header.addWidget(title, 1)
-        header.addWidget(self.reset_memory_button)
+        identity = QVBoxLayout()
+        identity.setSpacing(2)
+        identity.addWidget(title)
+        identity.addWidget(self.hint)
+        header.addLayout(identity, 1)
         header.addWidget(self.new_run_button)
+        header.addWidget(more)
         layout.addLayout(header)
         self.older_messages_button = QPushButton()
         self.older_messages_button.setObjectName("SmallButton")
         self.older_messages_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.older_messages_button.clicked.connect(self.show_older_messages)
         self.older_messages_button.hide()
-        identity_row = QHBoxLayout()
-        identity_row.addWidget(self.hint, 1)
-        identity_row.addWidget(self.older_messages_button)
-        layout.addLayout(identity_row)
         layout.addWidget(self.game_tip)
+        layout.addWidget(self.older_messages_button, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.stream_timer = QTimer(self)
         self.stream_timer.setSingleShot(True)
@@ -152,8 +166,8 @@ class ChatPanel(QFrame):
         self.message_container = QWidget()
         self.message_container.setObjectName("ChatMessages")
         self.messages_layout = QVBoxLayout(self.message_container)
-        self.messages_layout.setContentsMargins(12, 12, 12, 12)
-        self.messages_layout.setSpacing(10)
+        self.messages_layout.setContentsMargins(0, 12, 6, 12)
+        self.messages_layout.setSpacing(14)
         self.messages_layout.addStretch(1)
         self.scroll_area.setWidget(self.message_container)
         scrollbar = self.scroll_area.verticalScrollBar()
@@ -168,24 +182,47 @@ class ChatPanel(QFrame):
         layout.addWidget(self.busy_label)
 
         input_frame = QFrame()
-        input_layout = QHBoxLayout(input_frame)
-        input_layout.setContentsMargins(0, 0, 0, 0)
-        input_layout.setSpacing(10)
+        input_frame.setObjectName("Composer")
+        input_layout = QVBoxLayout(input_frame)
+        input_layout.setContentsMargins(12, 8, 9, 8)
+        input_layout.setSpacing(3)
         self.input = MessageInput()
-        self.input.setPlaceholderText("例如：我想修改金币，当前有 500 个")
-        self.input.setMaximumHeight(76)
+        self.input.installEventFilter(self)
+        self.input.setObjectName("ComposerInput")
+        self.input.setAccessibleName("消息")
+        self.input.setPlaceholderText("描述你想修改的内容…")
+        self.input.setFixedHeight(46)
         self.send_button = QPushButton("发送")
         self.send_button.setObjectName("SendButton")
-        self.send_button.setFixedWidth(76)
+        self.send_button.setFixedWidth(62)
         self.send_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_button.clicked.connect(self.send_current_message)
         self.input.submitted.connect(self.send_current_message)
-        input_layout.addWidget(self.input, 1)
-        input_layout.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignBottom)
-        layout.addWidget(input_frame)
+        input_layout.addWidget(self.input)
         shortcuts = QLabel("回车发送 · Shift + 回车换行")
         shortcuts.setObjectName("Description")
-        layout.addWidget(shortcuts)
+        footer = QHBoxLayout()
+        footer.addWidget(shortcuts, 1)
+        self.latest_button = QPushButton("回到最新消息")
+        self.latest_button.setObjectName("SmallButton")
+        self.latest_button.clicked.connect(self.scroll_to_bottom)
+        self.latest_button.hide()
+        footer.addWidget(self.latest_button)
+        footer.addWidget(self.send_button)
+        input_layout.addLayout(footer)
+        layout.addWidget(input_frame)
+        self.input.textChanged.connect(self._update_send_button)
+        self._update_send_button()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.input and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            frame = self.input.parentWidget()
+            if frame is not None:
+                frame.setProperty("editing", event.type() == QEvent.Type.FocusIn)
+                frame.style().unpolish(frame)
+                frame.style().polish(frame)
+                frame.update()
+        return super().eventFilter(watched, event)
 
     def _create_message_row(self, text: str, is_user: bool) -> tuple[QWidget, MessageText]:
         """创建一条对齐后的消息气泡，返回消息行和内容标签。"""
@@ -198,12 +235,19 @@ class ChatPanel(QFrame):
         bubble_layout = QVBoxLayout(bubble)
         bubble_layout.setContentsMargins(14, 10, 14, 12)
         bubble_layout.setSpacing(5)
-        role = QLabel("你" if is_user else "AI 制作助手")
-        role.setObjectName("BubbleRole")
         content = MessageText(text)
-        bubble_layout.addWidget(role)
+        content.setAccessibleName("你的消息" if is_user else "AI 制作助手的回复")
+        if not is_user:
+            role = QLabel("AI 制作助手")
+            role.setObjectName("BubbleRole")
+            bubble_layout.addWidget(role)
         bubble_layout.addWidget(content)
+        content.ensurePolished()
         if is_user:
+            # 给短消息留下自然宽度，长消息仍由布局换行。
+            longest = max((content.fontMetrics().horizontalAdvance(line[:100])
+                           for line in text.splitlines()), default=0)
+            bubble.setMaximumWidth(min(560, max(64, longest + 36)))
             row_layout.addStretch(1)
             row_layout.addWidget(bubble, 4)
         else:
@@ -230,7 +274,8 @@ class ChatPanel(QFrame):
             self._remove_oldest_row()
             self._history_start += 1
         self._update_history_button()
-        self.scroll_to_bottom()
+        if is_user or self._follow_latest:
+            self.scroll_to_bottom()
 
     def _remove_oldest_row(self) -> None:
         row = self.messages_layout.takeAt(0).widget()
@@ -279,7 +324,6 @@ class ChatPanel(QFrame):
         self._stream_body = content
         self._stream_text = ""
         self._pending_stream_text = ""
-        self.scroll_to_bottom()
 
     def append_stream(self, text: str) -> None:
         """缓存流式文本并按固定间隔刷新气泡，更新后返回空。"""
@@ -300,7 +344,6 @@ class ChatPanel(QFrame):
         self._stream_text += pending
         if self._stream_body is not None:
             self._stream_body.setPlainText(self._stream_text)
-        self.scroll_to_bottom()
 
     def finish_stream(self, final_text: str = "") -> None:
         """结束当前流式消息并用最终文本校准，完成后返回空。"""
@@ -334,11 +377,11 @@ class ChatPanel(QFrame):
         self._stream_body = None
         self._stream_text = ""
         self._pending_stream_text = ""
-        self.scroll_to_bottom()
 
     def scroll_to_bottom(self) -> None:
         """把消息滚动条移动到最新位置，完成后返回空。"""
         self._follow_latest = True
+        self.latest_button.hide()
         scrollbar = self.scroll_area.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
@@ -348,13 +391,14 @@ class ChatPanel(QFrame):
 
     def _scroll_value_changed(self, value: int) -> None:
         self._follow_latest = value == self.scroll_area.verticalScrollBar().maximum()
+        self.latest_button.setVisible(not self._follow_latest)
 
     def update_workspace_identity(self, workspace: GameWorkspace) -> None:
         """同步游戏名称并显示游戏运行提示，更新完成后返回空。"""
         self.workspace = workspace
         self.hint.setText(workspace.name)
         self.game_tip.setText(
-            "肉鸽类游戏通常要进入对局才有局内货币数据。重开后请点击“我开了新一局”。"
+            "局内货币数据随对局刷新。重开后请点「我开了新一局」。"
         )
         self.game_tip.show()
         self.new_run_button.show()
@@ -363,7 +407,7 @@ class ChatPanel(QFrame):
         """为当前游戏开启独立会话并发送首句引导，完成后返回空。"""
         self.update_workspace_identity(workspace)
         self.add_message(
-            f"这里是「{workspace.name}」的独立会话，之后的对话都会保存于此。\n请告诉我：你想修改的物品或游戏币叫什么名字？\n例如“金币”“钻石”“木材”。如果知道当前数值，也可以一起发给我。",
+            f"你想在「{workspace.name}」里修改什么？可以发来物品名称和当前数值，例如“金币，现在有 500 个”。",
             is_user=False,
         )
 
@@ -385,10 +429,10 @@ class ChatPanel(QFrame):
 
     def set_busy(self, busy: bool, status_text: str = "") -> None:
         """切换等待状态并显示进度文字，更新完成后返回空。"""
-        self.input.setEnabled(not busy)
-        self.send_button.setEnabled(not busy)
+        self._busy = busy
+        self._update_send_button()
         self.new_run_button.setEnabled(not busy)
-        self.reset_memory_button.setEnabled(not busy)
+        self.reset_memory_action.setEnabled(not busy)
         if busy:
             self.busy_label.setText(status_text or "正在处理，请稍等……")
             self.busy_label.show()
@@ -396,3 +440,6 @@ class ChatPanel(QFrame):
             self.busy_label.hide()
             if self.isVisible():
                 self.input.setFocus()
+
+    def _update_send_button(self) -> None:
+        self.send_button.setEnabled(not self._busy and bool(self.input.toPlainText().strip()))

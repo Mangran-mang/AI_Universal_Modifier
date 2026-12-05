@@ -54,7 +54,7 @@ class GameSupportInspectorTest(unittest.TestCase):
         )
         report = self.inspector.inspect(self.root)
         self.assertIs(report.verdict, SupportVerdict.ONLINE_SUSPECTED)
-        self.assertIn("服务器", report.summary)
+        self.assertIn("可继续检查本地数据", report.summary)
 
     def test_firebase_config_marks_online(self) -> None:
         """检查存在 Firebase 配置时判定为疑似联网，并返回空。"""

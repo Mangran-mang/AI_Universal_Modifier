@@ -1,6 +1,7 @@
 """把异步 AI 和游戏写入操作放到后台线程。"""
 
 import threading
+from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
@@ -10,6 +11,29 @@ from universal_modifier.infrastructure.agent.runtime.game_agent import AgentTurn
 from universal_modifier.domain.models.modifier import ModifierScalar
 from universal_modifier.domain.ports.modifier import ModifierValidationResult
 from universal_modifier.ui.desktop.async_runtime import AsyncTaskRunner
+from universal_modifier.infrastructure.game.files.meme_mayhem_campaign import set_campaign_gold
+
+
+class CampaignGoldWorker(QThread):
+    """在后台生成、复核或还原普通对局的资源包。"""
+
+    def __init__(self, game: Path, amount: int | None, parent) -> None:
+        super().__init__(parent)
+        self.game = game
+        self.amount = amount
+        self.message = ""
+
+    def run(self) -> None:
+        try:
+            set_campaign_gold(self.game, self.amount)
+        except Exception as error:
+            self.message = f"资源未更新：{error}"
+        else:
+            self.message = (
+                "已还原原版开局金币。"
+                if self.amount is None
+                else f"普通对局基础金币已设为 {self.amount:,}。启动游戏并新开普通对局，角色加成另计。"
+            )
 
 
 def friendly_agent_error(error: Exception) -> str:
@@ -132,9 +156,6 @@ class ModifierApplyWorker(QThread):
                     self._modifier_id,
                     self._values,
                     intent=self._intent,
-                    success_reason=(
-                        "" if self._quiet else "用户从右侧修改器输入数值，写入后读回验证"
-                    ),
                     quiet=self._quiet,
                 )
             )

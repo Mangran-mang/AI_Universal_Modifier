@@ -17,6 +17,7 @@ class FailureCause(StrEnum):
     UNSUPPORTED = "unsupported"
     UNSTABLE_LOCATOR = "unstable_locator"
     FILE_UNSUPPORTED = "file_unsupported"
+    NO_GAME_EFFECT = "no_game_effect"
 
 
 FAILURE_CAUSE_LABELS: dict[FailureCause, str] = {
@@ -27,6 +28,7 @@ FAILURE_CAUSE_LABELS: dict[FailureCause, str] = {
     FailureCause.UNSUPPORTED: "游戏带反作弊或明确不支持",
     FailureCause.UNSTABLE_LOCATOR: "定位规则在游戏重启后失效",
     FailureCause.FILE_UNSUPPORTED: "存档格式无法直接编辑",
+    FailureCause.NO_GAME_EFFECT: "写入后游戏内无效果",
 }
 
 

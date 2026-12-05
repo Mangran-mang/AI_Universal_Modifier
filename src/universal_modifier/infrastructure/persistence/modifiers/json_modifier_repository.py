@@ -17,6 +17,7 @@ from universal_modifier.domain.models.locator import (
 )
 from universal_modifier.domain.models.memory_scan import MemoryValueType
 from universal_modifier.domain.models.modifier import (
+    EffectStatus,
     ModifierBinding,
     ModifierDefinition,
     ModifierField,
@@ -161,6 +162,7 @@ class JsonModifierRepository:
             "executable_path": modifier.executable_path,
             "executable_sha256": modifier.executable_sha256,
             "persistence_status": modifier.persistence_status.value,
+            "effect_status": modifier.effect_status.value,
             "origin_process_key": modifier.origin_process_key,
             "verified_processes": list(modifier.verified_processes),
             "last_error": modifier.last_error,
@@ -254,6 +256,7 @@ class JsonModifierRepository:
             executable_path=str(data.get("executable_path", ""))[:4096],
             executable_sha256=executable_sha256.casefold(),
             persistence_status=PersistenceStatus(str(data.get("persistence_status", "temporary"))),
+            effect_status=EffectStatus(str(data.get("effect_status", "unverified"))),
             origin_process_key=origin_process_key,
             verified_processes=tuple(unique_verified),
             last_error=str(data.get("last_error", ""))[:1000],

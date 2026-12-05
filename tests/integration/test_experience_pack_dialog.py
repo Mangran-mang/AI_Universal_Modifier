@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
+from universal_modifier.infrastructure.persistence.experiences.verified_lessons import verified_lessons
 from universal_modifier.ui.desktop.dialogs.experience_pack_dialog import ExperiencePackDialog
 
 
@@ -32,6 +33,9 @@ class FakePackService:
             )
         ]
         self.directory = Path(tempfile.gettempdir()) / "经验包测试"
+
+    def local_lessons(self):
+        return verified_lessons(self.directory)
 
     def list_packs(self) -> list[ExperiencePackSummary]:
         """返回当前模拟经验包列表。"""
@@ -74,6 +78,9 @@ class ExperiencePackDialogTest(unittest.TestCase):
         service = FakePackService()
         dialog = ExperiencePackDialog(service, "星露谷物语")
         self.wait_for_loading(dialog)
+        self.assertEqual(dialog.tabs.currentWidget(), dialog.lesson_reader)
+        self.assertIn("受控购买", dialog.lesson_reader.toPlainText())
+        dialog.tabs.setCurrentIndex(1)
         self.assertEqual(dialog.pack_list.count(), 1)
         self.assertIn("未启用", dialog.pack_list.item(0).text())
         self.assertIn("启用", dialog.toggle_button.text())

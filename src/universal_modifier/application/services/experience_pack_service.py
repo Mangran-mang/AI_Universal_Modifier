@@ -73,6 +73,10 @@ class ExperiencePackService:
         )
         return self._store.save(pack)
 
+    def local_lessons(self) -> list[ExperienceRecord]:
+        """读取当前游戏和跨游戏经验，供桌面经验库展示。"""
+        return self._local_experiences.search(self._game_key(), limit=50)
+
     def import_pack(self, source_path: str | Path) -> Path:
         """导入与当前游戏匹配的外部经验包，返回归档后的文件路径。"""
         return self._store.import_pack_file(

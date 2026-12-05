@@ -24,7 +24,7 @@ class GameSupportReport:
     def summary(self) -> str:
         """生成一句可直接展示给玩家的结论，返回中文文本。"""
         if self.verdict is SupportVerdict.REFUSED:
-            return "这款游戏带有反作弊或强制联网组件，本工具不会尝试修改"
+            return "这款游戏带有反作弊组件，本工具不会尝试修改"
         if self.verdict is SupportVerdict.ONLINE_SUSPECTED:
-            return "这款游戏包含内购或云服务组件，数值很可能保存在服务器上"
+            return "安装目录含云服务或内购组件，可继续检查本地数据"
         return "没有发现联网或反作弊组件，可以按单机游戏流程尝试"

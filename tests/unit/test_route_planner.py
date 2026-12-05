@@ -63,6 +63,12 @@ class RoutePlannerTest(unittest.TestCase):
         plan = plan_route(make_profile(adapter_available=True))
         self.assertIs(plan.route, ModificationRoute.SEMANTIC_ADAPTER)
 
+    def test_install_database_can_be_inspected_before_scanning(self) -> None:
+        plan = plan_route(make_profile(install_config_files=("slots/main.sqlite3",)))
+        self.assertIs(plan.route, ModificationRoute.SAVE_FILE)
+        self.assertIn("location=install", plan.reasons[0])
+        self.assertTrue(any("inspect_sqlite" in step for step in plan.steps))
+
     def test_falls_back_to_memory_scan(self) -> None:
         """检查没有存档也没有适配器时走内存扫描，并返回空。"""
         plan = plan_route(make_profile())
@@ -70,8 +76,7 @@ class RoutePlannerTest(unittest.TestCase):
         self.assertEqual(plan.confidence, "中")
         self.assertTrue(plan.steps)
 
-    def test_online_suspected_lowers_confidence(self) -> None:
-        """检查疑似联网游戏降低把握程度并带上风险提示，并返回空。"""
+    def test_cloud_component_does_not_change_local_route(self) -> None:
         profile = make_profile(
             support=GameSupportReport(
                 verdict=SupportVerdict.ONLINE_SUSPECTED,
@@ -80,8 +85,7 @@ class RoutePlannerTest(unittest.TestCase):
         )
         plan = plan_route(profile)
         self.assertIs(plan.route, ModificationRoute.MEMORY_SCAN)
-        self.assertEqual(plan.confidence, "低")
-        self.assertIn("含内购组件", plan.warnings)
+        self.assertEqual(plan, plan_route(make_profile()))
 
     def test_save_directory_without_editable_file_stays_on_memory(self) -> None:
         """检查只找到二进制存档时仍走内存路线，并返回空。"""

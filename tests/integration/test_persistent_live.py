@@ -11,7 +11,7 @@ import psutil
 
 from universal_modifier.application.services.game_tool_service import GameToolService
 from universal_modifier.domain.models.memory_scan import MemoryValueType
-from universal_modifier.domain.models.modifier import PersistenceStatus
+from universal_modifier.domain.models.modifier import EffectStatus, PersistenceStatus
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.memory_access import GameRuntimeStatus
 from universal_modifier.infrastructure.persistence.in_memory.experiences import InMemoryExperienceRepository
@@ -25,7 +25,7 @@ from universal_modifier.infrastructure.game.locator.address_locator import Windo
 from universal_modifier.infrastructure.game.locator.module_inspector import WindowsModuleInspector
 
 CHILD_CODE = r"""
-import ctypes, os, time
+import ctypes, os, sys
 buffer = ctypes.create_string_buffer(64)
 for index in range(64):
     if 32 <= index < 36:
@@ -35,7 +35,18 @@ for index in range(64):
 target = ctypes.cast(ctypes.addressof(buffer) + 32, ctypes.POINTER(ctypes.c_int32))
 target[0] = 123456789
 print(os.getpid(), ctypes.addressof(buffer) + 32, flush=True)
-time.sleep(60)
+for line in sys.stdin:
+    action, amount = line.split()
+    amount = int(amount)
+    if action == "earn":
+        target[0] += amount
+        print(target[0], flush=True)
+    elif action == "buy":
+        if target[0] < amount:
+            print("unaffordable", flush=True)
+        else:
+            target[0] -= amount
+            print(f"purchased {target[0]}", flush=True)
 """
 
 
@@ -120,6 +131,7 @@ class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
         """启动受控数值进程并让运行时采用其身份，返回进程和地址。"""
         process = subprocess.Popen(
             [sys.executable, "-c", CHILD_CODE],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -158,6 +170,14 @@ class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
             process.stdout.close()
         if process.stderr is not None:
             process.stderr.close()
+            if process.stdin is not None:
+                process.stdin.close()
+
+    @staticmethod
+    def game_action(process: subprocess.Popen, action: str) -> str:
+        process.stdin.write(action + "\n")
+        process.stdin.flush()
+        return process.stdout.readline().strip()
 
     async def test_real_scan_restart_validate_and_apply(self) -> None:
         """检查真实内存中候选跨两次重启后仍能定位并写入。"""
@@ -165,15 +185,7 @@ class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
         session = self.service.scan_value("int32", "123456789")
         self.assertIn(first_address, [item.address for item in session.candidates])
 
-        self.assertEqual(
-            self.memory.write(
-                self.runtime.process_id,
-                MemoryValueType.INT32,
-                [first_address],
-                987654321,
-            ),
-            1,
-        )
+        self.assertEqual(self.game_action(first_process, "earn 864197532"), "987654321")
         refined = self.service.refine_scan(session.id, "987654321")
         self.assertEqual([item.address for item in refined.candidates], [first_address])
         modifier = self.service.create_modifier(
@@ -199,7 +211,7 @@ class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_validation.modifier.bindings[0].addresses, (second_address,))
 
         self.stop_child(self.children[-1])
-        _third_process, third_pid, third_address = self.start_child()
+        third_process, third_pid, third_address = self.start_child()
         second_validation = await self.service.validate_persistent_modifier(
             modifier.id,
             {"gold": 123456789},
@@ -211,14 +223,21 @@ class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second_validation.modifier.validation_runs, 2)
         self.assertEqual(second_validation.modifier.bindings[0].addresses, (third_address,))
 
-        applied = await self.service.apply_modifier(modifier.id, {"gold": 777777})
+        self.assertEqual(self.game_action(third_process, "buy 500000000"), "unaffordable")
+        applied = await self.service.apply_modifier(modifier.id, {"gold": 777777777})
         self.assertTrue(applied.success, applied.message)
+        self.assertEqual(self.service.recall_lessons(), [])
+        self.assertEqual(self.game_action(third_process, "buy 500000000"), "purchased 277777777")
+        review = self.service.record_modifier_effect(modifier.id, applied.effect_check_id, True)
+        self.assertTrue(review.success)
+        self.assertIs(self.registry.get(modifier.id).effect_status, EffectStatus.CONFIRMED)
+        self.assertEqual(len(self.service.recall_lessons()), 1)
         values = self.memory.read(
             third_pid,
             MemoryValueType.INT32,
             [third_address],
         )
-        self.assertEqual(values[0].value, 777777)
+        self.assertEqual(values[0].value, 277777777)
         self.assertNotEqual(second_pid, third_pid)
 
 

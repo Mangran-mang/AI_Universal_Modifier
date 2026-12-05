@@ -1,5 +1,6 @@
 """当前游戏的经验包导入和启用管理对话框。"""
 
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
@@ -13,11 +14,14 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
+from universal_modifier.domain.models.experience import ExperienceRecord, MethodScope
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
 
 
@@ -25,6 +29,8 @@ class PackListWorker(QThread):
     """在后台读取游戏指纹和经验包列表。"""
 
     completed = Signal(object)
+    lessons_loaded = Signal(object)
+    lessons_failed = Signal(str)
     failed = Signal(str)
 
     def __init__(self, service: ExperiencePackService, parent=None) -> None:
@@ -34,6 +40,10 @@ class PackListWorker(QThread):
 
     def run(self) -> None:
         """读取经验包并发送结果，结束后返回空。"""
+        try:
+            self.lessons_loaded.emit(self._service.local_lessons())
+        except (ValueError, RuntimeError, OSError) as error:
+            self.lessons_failed.emit(str(error))
         try:
             packs = self._service.list_packs()
         except (ValueError, RuntimeError, OSError) as error:
@@ -56,32 +66,33 @@ class ExperiencePackDialog(QDialog):
         self._service = service
         self._summaries: dict[str, ExperiencePackSummary] = {}
         self._load_worker: PackListWorker | None = None
-        self.setWindowTitle("游戏经验包")
+        self.setWindowTitle("经验库")
         self.resize(760, 620)
         self.setModal(True)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(26, 24, 26, 22)
-        layout.setSpacing(12)
-
-        eyebrow = QLabel("游戏经验包")
-        eyebrow.setObjectName("PanelEyebrow")
-        title = QLabel(f"{game_name} · 修改经验")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 22, 24, 18)
+        outer.setSpacing(14)
+        title = QLabel(game_name)
+        title.setTextFormat(Qt.TextFormat.PlainText)
         title.setObjectName("PanelTitle")
-        description = QLabel(
-            "这里存放当前游戏的本机经验和别人分享的经验包。外部经验包导入后默认停用，需要你确认后才会提供给 AI 参考。"
-        )
+        outer.addWidget(title)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs, 1)
+        self.lesson_reader = QTextBrowser()
+        self.lesson_reader.setObjectName("LessonReader")
+        self.lesson_reader.setAccessibleName("本机经验")
+        self.lesson_reader.setOpenLinks(False)
+        self.lesson_reader.setPlainText("正在读取本机经验…")
+        self.tabs.addTab(self.lesson_reader, "本机经验")
+        packs_page = QWidget()
+        self.tabs.addTab(packs_page, "外部经验包")
+        layout = QVBoxLayout(packs_page)
+        layout.setContentsMargins(0, 12, 0, 0)
+        layout.setSpacing(12)
+        description = QLabel("导入的经验包默认停用。手动启用后，AI 可以检索其中的方法。")
         description.setObjectName("Description")
         description.setWordWrap(True)
-        layout.addWidget(eyebrow)
-        layout.addWidget(title)
         layout.addWidget(description)
-
-        warning = QLabel(
-            "安全提示：经验包只包含修改方法，不包含可执行代码。社区经验不会被直接执行，AI 仍需在本机重新扫描和验证。"
-        )
-        warning.setObjectName("GameTip")
-        warning.setWordWrap(True)
-        layout.addWidget(warning)
 
         toolbar = QHBoxLayout()
         self.import_button = QPushButton("导入经验包")
@@ -120,9 +131,23 @@ class ExperiencePackDialog(QDialog):
         close_button.clicked.connect(self.accept)
         action_row.addWidget(self.toggle_button)
         action_row.addStretch(1)
-        action_row.addWidget(close_button)
         layout.addLayout(action_row)
+        outer.addWidget(close_button, 0, Qt.AlignmentFlag.AlignRight)
         self.refresh_packs()
+
+    def display_lessons(self, records: list[ExperienceRecord]) -> None:
+        sections = []
+        for record in records:
+            scope = "此游戏" if record.scope is MethodScope.GAME else "通用方法"
+            source = {"verified": "项目实测", "auto": "自动记录"}.get(record.source, "AI 总结")
+            steps = "".join(f"<li>{escape(step)}</li>" for step in record.steps)
+            evidence = f"<p><b>验证记录</b>　{escape(record.evidence)}</p>" if record.evidence else ""
+            sections.append(
+                f'<p style="color:#61666d">{scope}　·　{source}</p>'
+                f'<h3>{escape(record.task)}</h3><p>{escape(record.why_success)}</p>'
+                f'<ol>{steps}</ol>{evidence}'
+            )
+        self.lesson_reader.setHtml("<hr>".join(sections) or "<p>当前还没有可用经验。</p>")
 
     def refresh_packs(self) -> None:
         """在后台重新读取经验包并刷新列表，完成后返回空。"""
@@ -134,6 +159,8 @@ class ExperiencePackDialog(QDialog):
         self.refresh_button.setEnabled(False)
         self.toggle_button.setEnabled(False)
         worker = PackListWorker(self._service, self)
+        worker.lessons_loaded.connect(self.display_lessons)
+        worker.lessons_failed.connect(self.lesson_reader.setPlainText)
         worker.completed.connect(self.display_packs)
         worker.failed.connect(self.display_load_error)
         worker.finished.connect(worker.deleteLater)

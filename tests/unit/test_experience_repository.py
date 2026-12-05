@@ -65,6 +65,30 @@ class JsonlExperienceRepositoryTest(unittest.TestCase):
             records = repository.search("游戏A")
             self.assertEqual(len(records), 2)
 
+    def test_supplied_lessons_survive_reopen_and_match_game_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "data"
+            game = root / "renamed-folder"
+            app = game / "Meme Mayhem_Data"
+            app.mkdir(parents=True)
+            (app / "app.info").write_text("Cr3 Studio\nMeme Mayhem\n", encoding="utf-8")
+            (game / "Meme Mayhem.exe").touch()
+            user_record = make_record("*", "玩家自己的经验", MethodScope.GENERAL)
+            JsonlExperienceRepository(data).save(user_record)
+            JsonlExperienceRepository.for_game(data, game)
+            reopened = JsonlExperienceRepository.for_game(data, game)
+            key = str(game.resolve()).casefold()
+            matches = reopened.search(key, "金币")
+            self.assertEqual([r.scope for r in matches], [MethodScope.GAME, MethodScope.GENERAL])
+            self.assertIn("10,055", matches[0].evidence)
+            self.assertEqual(reopened.search(key, "10,055", include_general=False), matches[:1])
+            other = root / "Meme Mayhem"
+            unrelated = JsonlExperienceRepository.for_game(data, other)
+            self.assertEqual(unrelated.search(str(other.resolve()).casefold(), "金币"), matches[1:])
+            self.assertIn(user_record, reopened.search(key))
+            self.assertEqual(len((data / "经验库.jsonl").read_text(encoding="utf-8").splitlines()), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

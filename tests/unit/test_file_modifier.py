@@ -121,6 +121,27 @@ class FileModifierServiceTest(unittest.TestCase):
         """检查能读到文件里的当前值，并返回空。"""
         self.assertEqual(self.service.read_current(self.binding), 100)
 
+    def test_find_fields_from_two_observations_without_known_field_names(self) -> None:
+        initial = '{"state":[{"a":100}],"other":100,"text":"100"}'
+        self.save_path.write_text(initial, encoding="utf-8")
+        first = self.service.find_numeric_fields(self.binding.relative_path, FileFormat.JSON, 100, "install")
+        self.assertEqual(first, (("state.0.a", ModifierValueType.INTEGER), ("other", ModifierValueType.INTEGER)))
+        self.assertEqual(self.save_path.read_text(encoding="utf-8"), initial)
+        self.save_path.write_text(initial.replace('"a":100', '"a":125'), encoding="utf-8")
+        second = self.service.find_numeric_fields(self.binding.relative_path, FileFormat.JSON, 125, "install")
+        self.assertEqual(second, (("state.0.a", ModifierValueType.INTEGER),))
+        observed_binding = FileFieldBinding(
+            FileFormat.JSON, self.binding.relative_path, tuple(second[0][0].split(".")), second[0][1],
+        )
+        self.assertEqual(self.service.preview(observed_binding, 250, expected_current=125).old_value, 125)
+
+    def test_find_ini_uses_existing_section_and_key_rules(self) -> None:
+        path = self.game_directory / "state.ini"
+        path.write_text('coins=0\n[Run]\nx=1.25 ; current\nX=8\n', encoding="utf-8")
+        matches = self.service.find_numeric_fields(path.name, FileFormat.INI, 1.25, "install")
+        self.assertEqual(matches, (("Run.x", ModifierValueType.FLOAT),))
+        self.assertEqual(self.service.find_numeric_fields(path.name, FileFormat.INI, 8, "install"), ())
+
     def test_preview_does_not_touch_file(self) -> None:
         """检查预览只生成差异，不修改磁盘文件，并返回空。"""
         before = self.save_path.read_text(encoding="utf-8")

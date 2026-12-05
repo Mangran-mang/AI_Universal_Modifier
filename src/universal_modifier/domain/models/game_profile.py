@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 
 from universal_modifier.domain.models.game_support import GameSupportReport
@@ -37,6 +38,14 @@ class SaveCandidate:
     file_count: int
     editable_files: tuple[str, ...] = ()
     sample_files: tuple[str, ...] = ()
+
+    @property
+    def location(self) -> str:
+        """为同类别下的不同存档目录生成可复用的位置标识。"""
+        if self.kind is SaveLocationKind.INSTALL_DIRECTORY:
+            return "install"
+        identifier = sha256(str(self.path).encode("utf-8")).hexdigest()[:16]
+        return f"{self.kind.value}:{identifier}"
 
     @property
     def label(self) -> str:

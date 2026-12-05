@@ -78,6 +78,8 @@ class FileModifierService:
         root = self._save_roots.get(root_name)
         if root is None:
             label = ROOT_LABELS.get(root_name, root_name)
+            if any(key.startswith(f"{root_name}:") for key in self._save_roots):
+                raise ValueError(f"{label}有多个存档目录，请使用 inspect_game 列出的完整 location")
             raise ValueError(
                 f"还没有确认{label}里的存档位置，请先运行一次游戏侦察再修改"
             )
@@ -86,8 +88,27 @@ class FileModifierService:
     def read_current(self, binding: FileFieldBinding) -> ModifierScalar:
         """读取字段当前值，返回按字段类型转换后的数值。"""
         path = self.resolve_path(binding)
-        document, _text = self._load(path, binding)
+        document, _text = self._load(path, binding.format, binding.encoding)
         return self._normalize(document.read(binding.selector), binding.value_type)
+
+    def find_numeric_fields(
+        self, relative_path: str, file_format: FileFormat, current_value: int | float, root: str,
+    ) -> tuple[tuple[str, ModifierValueType], ...]:
+        """按玩家观察到的数值查找可交给现有预览流程的字段。"""
+        path = self.resolve_target(relative_path, root)
+        document, _ = self._load(path, file_format, "utf-8")
+        matches: list[tuple[str, ModifierValueType]] = []
+        for selector, value in document.numeric_fields():
+            if value != current_value or not all(
+                part and part == part.strip() and not any(char in part for char in ".|\r\n")
+                for part in selector
+            ):
+                continue
+            value_type = ModifierValueType.INTEGER if isinstance(value, int) else ModifierValueType.FLOAT
+            matches.append((".".join(selector), value_type))
+            if len(matches) >= 20:
+                break
+        return tuple(matches)
 
     def preview(
         self,
@@ -97,7 +118,7 @@ class FileModifierService:
     ) -> FileChangePreview:
         """生成修改预览，不写入任何文件，返回预览内容。"""
         path = self.resolve_path(binding)
-        document, original = self._load(path, binding)
+        document, original = self._load(path, binding.format, binding.encoding)
         old_value = self._normalize(document.read(binding.selector), binding.value_type)
         if expected_current is not None and not _same_value(
             old_value, expected_current
@@ -165,7 +186,7 @@ class FileModifierService:
     ) -> FileChangeResult:
         """核对当前值、备份并写入，返回修改结果。"""
         path = self.resolve_path(binding)
-        document, original = self._load(path, binding)
+        document, original = self._load(path, binding.format, binding.encoding)
         old_value = self._normalize(document.read(binding.selector), binding.value_type)
         if not _same_value(old_value, expected_current):
             return FileChangeResult(
@@ -180,7 +201,7 @@ class FileModifierService:
         backup_path = self._backup(path, original, binding.encoding)
         _atomic_write(path, updated, binding.encoding)
 
-        check, _text = self._load(path, binding)
+        check, _text = self._load(path, binding.format, binding.encoding)
         if not _same_value(
             self._normalize(check.read(binding.selector), binding.value_type),
             new_value,
@@ -429,17 +450,18 @@ class FileModifierService:
         except OSError:
             return
 
-    def _load(self, path: Path, binding: FileFieldBinding):
+    def _load(self, path: Path, file_format: FileFormat, encoding: str):
         """按格式读取并解析文档，返回文档对象和原始文本。"""
         try:
-            text = path.read_text(encoding=binding.encoding)
+            with path.open(encoding=encoding) as stream:
+                text = stream.read(8 * 1024 * 1024 + 1)
         except UnicodeDecodeError as error:
             raise ValueError(
-                f"这个文件不是 {binding.encoding} 编码，可能是存档被加密或编码不同"
+                f"这个文件不是 {encoding} 编码，可能是存档被加密或编码不同"
             ) from error
         except OSError as error:
             raise ValueError(f"无法读取文件：{error}") from error
-        if binding.format is FileFormat.JSON:
+        if file_format is FileFormat.JSON:
             return JsonDocument(text), text
         return IniDocument(text), text
 
