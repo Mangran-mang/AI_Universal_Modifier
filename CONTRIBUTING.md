@@ -71,6 +71,27 @@ docs: 补充存档后端的设计说明
 test: 覆盖适配器版本不符的拒绝路径
 ```
 
+## 发版
+
+推一个 `v` 开头的 tag，`release.yml` 会自动跑测试、构建 exe 并挂到 Release：
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+三条硬限制，改动流程前先看清楚：
+
+| 限制 | 数值 | 影响 |
+| --- | --- | --- |
+| 单个 Release 资产 | 2 GiB | 打包产物约 66 MB，够用 |
+| 仓库单个文件 | 100 MiB | **绝不提交 `dist/`、`build/`** |
+| Git LFS 免费额度 | 1 GiB | 用不到，Release 资产不占 LFS |
+
+所以规矩是：**源码进仓库，exe 只挂在 Release 上**。`.gitignore` 已排除 `dist/`、`build/`、`*.spec`。
+
+测试不过不会发版；构建产物同时保留为 Actions artifact 7 天，方便排查。
+
 ## 敏感信息
 
 提交前请确认没有带入：
