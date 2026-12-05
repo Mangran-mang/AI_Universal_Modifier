@@ -7,7 +7,11 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from universal_modifier.application.services.game_tool_service import GameToolService
+from universal_modifier.application.services.game_tool_service import (
+    MAX_ROUTE_FAILURES,
+    ROUTE_MEMORY,
+    GameToolService,
+)
 from universal_modifier.domain.models.memory_scan import (
     MAX_REFINEMENT_CANDIDATES,
     MemoryValueType,
@@ -159,6 +163,49 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
             engine=self.engine,
             experiences=self.experiences,
         )
+        # 这些用例直接测扫描链路，先补上「已侦察、已看路线」的前置状态。
+        self.service.mark_inspected()
+        self.service.mark_planned()
+
+    def test_scan_requires_reconnaissance_first(self) -> None:
+        """检查没做侦察就扫描会被拦下，并返回空。"""
+        service = GameToolService(
+            workspace=self.workspace,
+            runtime=self.runtime,
+            memory=self.memory,
+            scan_sessions=self.sessions,
+            modifiers=self.modifiers,
+            engine=self.engine,
+            experiences=self.experiences,
+        )
+        with self.assertRaises(ToolError) as context:
+            service.scan_value("int32", "100")
+        self.assertIs(context.exception.status, ToolStatus.NEED_OBSERVATION)
+        self.assertIn("inspect_game", context.exception.next_step)
+
+        service.mark_inspected()
+        with self.assertRaises(ToolError):
+            service.scan_value("int32", "100")
+
+        service.mark_planned()
+        self.assertTrue(service.scan_value("int32", "100").candidates)
+
+    def test_route_exhaustion_forces_switch(self) -> None:
+        """检查同一路线连续失败到上限后被拒绝，并返回空。"""
+        for _index in range(MAX_ROUTE_FAILURES):
+            self.service.note_route_outcome(ROUTE_MEMORY, False)
+        with self.assertRaises(ToolError) as context:
+            self.service.scan_value("int32", "100")
+        self.assertIs(context.exception.status, ToolStatus.UNSUPPORTED)
+        self.assertIn("换一条路线", context.exception.next_step)
+
+    def test_route_success_resets_failure_count(self) -> None:
+        """检查成功一次后失败计数清零，并返回空。"""
+        self.service.note_route_outcome(ROUTE_MEMORY, False)
+        self.service.note_route_outcome(ROUTE_MEMORY, False)
+        self.service.scan_value("int32", "100")
+        self.service.note_route_outcome(ROUTE_MEMORY, False)
+        self.assertEqual(self.service._route_failures[ROUTE_MEMORY], 1)
 
     async def test_scan_refine_create_and_apply(self) -> None:
         """检查完整修改链路可写回并验证，完成后返回空。"""
@@ -247,6 +294,8 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
             engine=self.engine,
             experiences=InMemoryExperienceRepository(),
         )
+        service.mark_inspected()
+        service.mark_planned()
         session = service.scan_value("int32", "100")
         self.assertEqual(len(session.candidates), 1200)
 

@@ -151,7 +151,7 @@ class PersistentModifierFlowTest(unittest.IsolatedAsyncioTestCase):
     def make_service(self) -> GameToolService:
         """使用当前模拟依赖装配修改器服务，返回服务对象。"""
         engine = MemoryModificationEngine(self.runtime, self.memory, self.locators)
-        return GameToolService(
+        service = GameToolService(
             workspace=self.workspace,
             runtime=self.runtime,
             memory=self.memory,
@@ -161,6 +161,10 @@ class PersistentModifierFlowTest(unittest.IsolatedAsyncioTestCase):
             experiences=InMemoryExperienceRepository(),
             locators=self.locators,
         )
+        # 用例直接测扫描链路，先补上「已侦察、已看路线」的前置状态。
+        service.mark_inspected()
+        service.mark_planned()
+        return service
 
     def create_candidate(self):
         """扫描并生成一个带定位规则的修改器，返回修改器定义。"""

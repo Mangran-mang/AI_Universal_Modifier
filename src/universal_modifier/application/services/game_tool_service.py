@@ -95,6 +95,10 @@ DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
 MAX_POINTER_SCAN_ADDRESSES = 2
 # 本工具安装的模组统一用这个归属标识，卸载时靠它确认不是别人的内容。
 MOD_OWNER = "ai-universal-modifier.game-mod"
+# 同一条路线连续失败到这次数，就不再接受同类调用，强制模型换路。
+MAX_ROUTE_FAILURES = 5
+ROUTE_MEMORY = "memory"
+ROUTE_ASSET = "asset"
 CONFIG_SUFFIXES = frozenset(
     {".json", ".ini", ".cfg", ".conf", ".properties", ".xml", ".db", ".sqlite", ".sqlite3"}
 )
@@ -175,11 +179,55 @@ class GameToolService:
         self._failures = failures
         self._data_directory = data_directory
         self._analysis = analysis
+        self._inspected = False
+        self._planned = False
+        self._route_failures: dict[str, int] = {}
         self._support_report: GameSupportReport | None = None
         self._profile: GameProfile | None = None
         self._route_plan: RoutePlan | None = None
         self._effect_checks: dict[str, _EffectCheck] = {}
         self._effect_lock = Lock()
+
+    def mark_inspected(self) -> None:
+        """记录本局已经做过游戏侦察，完成后返回空。"""
+        self._inspected = True
+
+    def mark_planned(self) -> None:
+        """记录本局已经看过路线清单，完成后返回空。"""
+        self._planned = True
+
+    def _require_reconnaissance(self) -> None:
+        """要求先侦察再看路线，未完成时抛出带下一步的错误。"""
+        if self._inspected and self._planned:
+            return
+        missing: list[str] = []
+        if not self._inspected:
+            missing.append("inspect_game")
+        if not self._planned:
+            missing.append("plan_route")
+        raise ToolError(
+            ToolStatus.NEED_OBSERVATION,
+            "还没看清这款游戏就开始扫描，很容易白试一轮",
+            f"请先调用 {' 和 '.join(missing)}，确认数据可能在哪，再开始扫描",
+        )
+
+    def _require_route(self, route: str) -> None:
+        """要求当前路线还没被判死，已耗尽时抛出换路建议。"""
+        used = self._route_failures.get(route, 0)
+        if used < MAX_ROUTE_FAILURES:
+            return
+        raise ToolError(
+            ToolStatus.UNSUPPORTED,
+            f"这条路已经连续失败 {used} 次，继续试大概率还是同样的结果",
+            "换一条路线：存档、资源包、官方模组或外部分析，不要再重复同一招",
+        )
+
+    def note_route_outcome(self, route: str, success: bool) -> None:
+        """记录一次路线尝试的成败，失败会累加计数。"""
+        if success:
+            self._route_failures[route] = 0
+            return
+        self._route_failures[route] = self._route_failures.get(route, 0) + 1
 
     @property
     def data_directory(self) -> Path | None:
@@ -285,6 +333,8 @@ class GameToolService:
         max_results: int = DEFAULT_SCAN_RESULTS,
     ) -> ScanSession:
         """扫描当前游戏数值并保存候选，返回本次扫描会话。"""
+        self._require_reconnaissance()
+        self._require_route(ROUTE_MEMORY)
         status = self.require_running_process()
         if value_type == "auto":
             memory_type = preferred_memory_type(status.engine)
@@ -311,10 +361,12 @@ class GameToolService:
             process_created_at=status.process_created_at,
         )
         self._scan_sessions.save(session)
+        self.note_route_outcome(ROUTE_MEMORY, bool(candidates))
         return session
 
     def refine_scan(self, session_id: str, raw_value: str) -> ScanSession:
         """用新数值缩小候选范围，返回更新后的扫描会话。"""
+        self._require_route(ROUTE_MEMORY)
         session = self._get_session(session_id)
         if len(session.candidates) > MAX_REFINEMENT_CANDIDATES:
             raise ToolError(
@@ -333,6 +385,7 @@ class GameToolService:
         )
         updated = replace(session, target_value=target_value, candidates=tuple(candidates))
         self._scan_sessions.save(updated)
+        self.note_route_outcome(ROUTE_MEMORY, bool(candidates))
         return updated
 
     def read_scan(self, session_id: str) -> list[ScanCandidate]:
@@ -841,15 +894,19 @@ class GameToolService:
                 str(error),
                 "请按 read_asset_text 读到的原文填写替换片段",
             ) from None
+        self._require_route(ROUTE_ASSET)
         patcher = AssetRulePatcher(UnityPyCodec(), ensure_closed=self._require_game_closed)
         try:
-            return patcher.apply(self.workspace.directory, patch)
+            result = patcher.apply(self.workspace.directory, patch)
         except ValueError as error:
+            self.note_route_outcome(ROUTE_ASSET, False)
             raise ToolError(
                 ToolStatus.WRITE_FAILED,
                 str(error),
                 "不要重复提交同一份改动；读回原文确认片段唯一后再试",
             ) from None
+        self.note_route_outcome(ROUTE_ASSET, True)
+        return result
 
     def restore_asset_rule(self, container: str) -> AssetPatchResult:
         """把资源容器还原成修改前的原始版本，返回还原结果。"""

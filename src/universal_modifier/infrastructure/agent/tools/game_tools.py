@@ -277,6 +277,7 @@ def create_game_tools(
         """新任务开始时侦察本机引擎、支持范围、存档位置和安装目录文件。"""
         try:
             profile = service.game_profile()
+            service.mark_inspected()
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
         lines = [
@@ -323,6 +324,7 @@ def create_game_tools(
         """列出当前游戏所有可选的修改路线、适用条件和风险。这是参考清单而不是命令：可以任选一条、组合多条，或采用清单外的做法。返回每条路线的可用性、把握程度、条件、步骤和注意事项。"""
         try:
             catalogue = service.route_catalogue()
+            service.mark_planned()
         except (ValueError, RuntimeError, OSError) as error:
             return error_message(error)
         lines = ["已知事实："]
@@ -558,7 +560,7 @@ def create_game_tools(
     @tool("scan_game_value")
     @budgeted(budget, "scan_game_value")
     def scan_game_value(value: str, value_type: str = "auto") -> str:
-        """扫描游戏当前显示的数值，开始一次内存查找。value_type 默认 auto，会按游戏引擎选择类型；也可指定 int32、int64、float、double。返回扫描会话、实际类型和候选数量。"""
+        """扫描游戏当前显示的数值，开始一次内存查找。value_type 默认 auto，会按游戏引擎选择类型；也可指定 uint8、int16、int32、int64、float、double，数值很小或老游戏可以试 uint8 和 int16。返回扫描会话、实际类型和候选数量。"""
         try:
             session = service.scan_value(value_type, value)
         except (ValueError, RuntimeError, OSError) as error:

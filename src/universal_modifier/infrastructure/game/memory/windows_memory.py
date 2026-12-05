@@ -104,6 +104,8 @@ def ensure_local_game_process(process_id: int) -> psutil.Process:
 def struct_format(value_type: MemoryValueType) -> str:
     """返回数值类型对应的字节格式，格式字符串用于打包和读取。"""
     formats = {
+        MemoryValueType.UINT8: "<B",
+        MemoryValueType.INT16: "<h",
         MemoryValueType.INT32: "<i",
         MemoryValueType.INT64: "<q",
         MemoryValueType.FLOAT: "<f",

@@ -116,7 +116,7 @@ class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
     def make_service(self) -> GameToolService:
         """使用真实内存和定位器装配服务，返回服务对象。"""
         engine = MemoryModificationEngine(self.runtime, self.memory, self.locators)
-        return GameToolService(
+        service = GameToolService(
             workspace=self.workspace,
             runtime=self.runtime,
             memory=self.memory,
@@ -126,6 +126,10 @@ class PersistentModifierLiveTest(unittest.IsolatedAsyncioTestCase):
             experiences=self.experiences,
             locators=self.locators,
         )
+        # 直接测扫描链路，先补上「已侦察、已看路线」的前置状态。
+        service.mark_inspected()
+        service.mark_planned()
+        return service
 
     def start_child(self) -> tuple[subprocess.Popen, int, int]:
         """启动受控数值进程并让运行时采用其身份，返回进程和地址。"""
