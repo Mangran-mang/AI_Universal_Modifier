@@ -10,7 +10,14 @@ from typing import Mapping
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
 )
+import json
+
 from universal_modifier.application.services.analysis_service import AnalysisService
+from universal_modifier.domain.models.asset_patch import AssetPatchResult, AssetRulePatch
+from universal_modifier.domain.models.game_mod import GameModPackage
+from universal_modifier.infrastructure.game.analysis.unitypy_codec import UnityPyCodec
+from universal_modifier.infrastructure.game.files.asset_rule_patcher import AssetRulePatcher
+from universal_modifier.infrastructure.game.mods.mod_installer import ModInstaller
 from universal_modifier.application.services.route_planner import (
     plan_route,
     route_catalogue,
@@ -86,6 +93,8 @@ MAX_BINDING_ADDRESSES = 1
 MAX_SCAN_RESULTS = 200000
 DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
 MAX_POINTER_SCAN_ADDRESSES = 2
+# 本工具安装的模组统一用这个归属标识，卸载时靠它确认不是别人的内容。
+MOD_OWNER = "ai-universal-modifier.game-mod"
 CONFIG_SUFFIXES = frozenset(
     {".json", ".ini", ".cfg", ".conf", ".properties", ".xml", ".db", ".sqlite", ".sqlite3"}
 )
@@ -809,6 +818,158 @@ class GameToolService:
                 str(error),
                 "请从 inspect_asset_container 的结果里挑一个文本类条目",
             ) from None
+
+    def apply_asset_rule(
+        self,
+        container: str,
+        entry: str,
+        find: str,
+        replace: str,
+    ) -> AssetPatchResult:
+        """把资源容器里的一段原文替换掉，返回修改结果。"""
+        patch = AssetRulePatch(
+            container=container,
+            entry=entry,
+            original_fragment=find,
+            replacement=replace,
+        )
+        try:
+            patch.validate()
+        except ValueError as error:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                str(error),
+                "请按 read_asset_text 读到的原文填写替换片段",
+            ) from None
+        patcher = AssetRulePatcher(UnityPyCodec(), ensure_closed=self._require_game_closed)
+        try:
+            return patcher.apply(self.workspace.directory, patch)
+        except ValueError as error:
+            raise ToolError(
+                ToolStatus.WRITE_FAILED,
+                str(error),
+                "不要重复提交同一份改动；读回原文确认片段唯一后再试",
+            ) from None
+
+    def restore_asset_rule(self, container: str) -> AssetPatchResult:
+        """把资源容器还原成修改前的原始版本，返回还原结果。"""
+        patcher = AssetRulePatcher(UnityPyCodec(), ensure_closed=self._require_game_closed)
+        try:
+            return patcher.restore(self.workspace.directory, container)
+        except ValueError as error:
+            raise ToolError(
+                ToolStatus.WRITE_FAILED,
+                str(error),
+                "确认游戏已退出后重试；仍失败就让玩家用游戏平台校验文件",
+            ) from None
+
+    def install_game_mod(
+        self,
+        mods_directory: str,
+        folder: str,
+        display_name: str,
+        description: str,
+        files_json: str,
+    ) -> Path:
+        """在游戏模组目录安装本地模组，返回模组目录。"""
+        files = self._parse_mod_files(files_json)
+        if not self._looks_like_mods_directory(mods_directory):
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                f"{mods_directory} 看起来不是模组目录",
+                "模组目录名需要包含 mod、mods 或 plugins，"
+                "请先确认游戏官方文档里加载模组的实际路径",
+            )
+        package = GameModPackage(
+            folder=folder,
+            display_name=display_name,
+            description=description,
+            owner=MOD_OWNER,
+            files=files,
+        )
+        try:
+            package.validate()
+        except ValueError as error:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                str(error),
+                "模组文件路径必须都在模组目录内",
+            ) from None
+        target = self._asset_path(mods_directory, ROOT_INSTALL)
+        try:
+            return ModInstaller().install(package, target)
+        except (ValueError, OSError) as error:
+            raise ToolError(
+                ToolStatus.WRITE_FAILED,
+                str(error),
+                "确认游戏已退出，且模组目录里没有别人的同名内容",
+            ) from None
+
+    def uninstall_game_mod(self, mods_directory: str, folder: str) -> bool:
+        """卸载本工具安装的模组，返回是否真的删除。"""
+        package = GameModPackage(
+            folder=folder,
+            display_name=folder,
+            description="",
+            owner=MOD_OWNER,
+            files=(("placeholder.txt", ""),),
+        )
+        target = self._asset_path(mods_directory, ROOT_INSTALL)
+        try:
+            return ModInstaller().uninstall(package, target)
+        except (ValueError, OSError) as error:
+            raise ToolError(
+                ToolStatus.WRITE_FAILED,
+                str(error),
+                "这个目录不属于本工具，不要手动删除别人的模组",
+            ) from None
+
+    def _require_game_closed(self) -> None:
+        """要求游戏不在运行，运行中抛出带下一步的错误。"""
+        try:
+            status = self._runtime.inspect(self.workspace)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if status.running:
+            raise ToolError(
+                ToolStatus.STALE_CONTEXT,
+                "游戏正在运行，改资源或装模组前必须先退出游戏",
+                "请让玩家保存并完全退出游戏，改完再启动",
+            )
+
+    @staticmethod
+    def _looks_like_mods_directory(relative_path: str) -> bool:
+        """判断路径名是否像模组目录，返回布尔值。"""
+        lowered = relative_path.replace("\\", "/").rstrip("/").casefold()
+        name = lowered.rsplit("/", 1)[-1]
+        return any(marker in name for marker in ("mod", "plugin"))
+
+    def _parse_mod_files(self, files_json: str) -> tuple[tuple[str, str], ...]:
+        """把 JSON 描述解析成模组文件列表，返回元组。"""
+        try:
+            data = json.loads(files_json)
+        except json.JSONDecodeError:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "模组文件必须是 JSON 对象，形如 {\"路径\": \"内容\"}",
+                "请先把文件内容整理成 JSON 再提交",
+            ) from None
+        if not isinstance(data, dict) or not data:
+            raise ToolError(
+                ToolStatus.INVALID_INPUT,
+                "模组文件不能为空",
+                "至少提供一个脚本文件",
+            )
+        files: list[tuple[str, str]] = []
+        for name, content in data.items():
+            if not isinstance(name, str) or not isinstance(content, str):
+                raise ToolError(
+                    ToolStatus.INVALID_INPUT,
+                    "模组文件的路径和内容都必须是文本",
+                    "请检查 JSON 里的键值是否都是字符串",
+                )
+            files.append((name, content))
+        return tuple(files)
 
     def _asset_path(self, relative_path: str, location: str) -> Path:
         """把相对路径解析为可读的资源文件路径，越界时抛出异常。"""

@@ -66,12 +66,20 @@ class UnityPyCodec:
             raise ValueError("新容器写入后复核失败，没有读到预期的内容")
 
     def _load(self, path: Path):
-        """加载容器，失败时抛出可读错误。"""
+        """加载容器，失败时抛出可读错误。
+
+        必须先读成字节再交给 UnityPy：用路径加载会在 Windows 上留住文件句柄，
+        随后同一文件就无法被原子替换，表现为「另一个程序正在使用此文件」。
+        """
         try:
             import UnityPy
         except ImportError:
             raise ValueError("没有安装 UnityPy，无法处理 Unity 资源容器") from None
         try:
-            return UnityPy.load(str(path))
+            contents = path.read_bytes()
+        except OSError as error:
+            raise ValueError(f"读不到资源容器：{error}") from None
+        try:
+            return UnityPy.load(contents)
         except Exception:
             raise ValueError("资源容器打不开，可能被加密或版本不支持") from None

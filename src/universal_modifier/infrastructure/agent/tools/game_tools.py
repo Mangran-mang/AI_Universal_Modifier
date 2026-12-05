@@ -416,6 +416,86 @@ def create_game_tools(
             "找到承载数值的脚本或字段后，先说明它影响的是开局值还是局内余额，再决定怎么改",
         )
 
+    @tool("apply_asset_rule")
+    @budgeted(budget, "apply_asset_rule")
+    def apply_asset_rule(container: str, entry: str, find: str, replace: str) -> str:
+        """把资源容器里的一段原文替换掉。find 必须先用 read_asset_text 从同一 entry 里读到，且整份内容里只能出现一次。会先备份原容器，可随时还原。返回结果和备份位置。"""
+        try:
+            result = service.apply_asset_rule(container, entry, find, replace)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"{result.message}\n备份：{result.backup_path}",
+            "告诉玩家启动游戏后新开一局，用实际玩法验证；改动不满意可以还原",
+        )
+
+    @tool("restore_asset_rule")
+    @budgeted(budget, "restore_asset_rule")
+    def restore_asset_rule(container: str) -> str:
+        """把资源容器还原成修改前的原始版本。玩家想撤销、或改动导致游戏异常时使用。返回还原结果。"""
+        try:
+            result = service.restore_asset_rule(container)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        if not result.success:
+            return format_tool_status(
+                ToolStatus.NEED_OBSERVATION,
+                result.message,
+                "没有备份时只能让玩家用游戏平台的文件校验修复",
+            )
+        return format_tool_status(
+            ToolStatus.OK,
+            result.message,
+            "告诉玩家已经恢复到原版，重新启动游戏即可",
+        )
+
+    @tool("install_game_mod")
+    @budgeted(budget, "install_game_mod")
+    def install_game_mod(
+        mods_directory: str,
+        folder: str,
+        display_name: str,
+        description: str,
+        files_json: str,
+    ) -> str:
+        """在游戏模组目录安装一个本地模组。mods_directory 是相对游戏目录的模组文件夹路径（名字需含 mod 或 plugins）；folder 是本模组目录名；files_json 形如 {\"additions/scripts/Trigger.lua.txt\": \"脚本内容\"}。会做归属标记，只能覆盖和卸载本工具装的内容。返回安装位置。"""
+        try:
+            destination = service.install_game_mod(
+                mods_directory,
+                folder,
+                display_name,
+                description,
+                files_json,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"模组已安装到 {destination}",
+            "告诉玩家需要在游戏里选择对应的模组模式，并在游戏内做一次真实操作验证",
+        )
+
+    @tool("uninstall_game_mod")
+    @budgeted(budget, "uninstall_game_mod")
+    def uninstall_game_mod(mods_directory: str, folder: str) -> str:
+        """卸载本工具安装的模组。只会删除带本工具归属标记的目录。返回是否删除。"""
+        try:
+            removed = service.uninstall_game_mod(mods_directory, folder)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        if not removed:
+            return format_tool_status(
+                ToolStatus.NEED_OBSERVATION,
+                "没有找到本工具安装的模组，无需卸载",
+                "如果玩家想删的是别的模组，不要代劳",
+            )
+        return format_tool_status(
+            ToolStatus.OK,
+            f"已卸载模组：{folder}",
+            "告诉玩家重新启动游戏后模组效果消失",
+        )
+
     @tool("recall_modification_lessons")
     @budgeted(budget, "recall_modification_lessons")
     def recall_modification_lessons(
@@ -952,6 +1032,10 @@ def create_game_tools(
         list_analysis_tools,
         inspect_asset_container,
         read_asset_text,
+        apply_asset_rule,
+        restore_asset_rule,
+        install_game_mod,
+        uninstall_game_mod,
         recall_modification_lessons,
         remember_modification_lesson,
         remember_failure,
