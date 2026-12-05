@@ -111,7 +111,10 @@ class ModifierPanel(QFrame):
         title = QLabel("普通对局 · 开局金币")
         title.setObjectName("SectionTitle")
         layout.addWidget(title)
-        self.gold_mod_help = QLabel("退出游戏后应用，下次新开普通对局时领取。")
+        self.gold_mod_help = QLabel(
+            "只影响新开局的初始金币，不会改动当前对局里的余额。"
+            "退出游戏后应用，下次从「开喷」新开一局时生效。"
+        )
         self.gold_mod_help.setObjectName("Description")
         self.gold_mod_help.setWordWrap(True)
         layout.addWidget(self.gold_mod_help)
@@ -142,7 +145,7 @@ class ModifierPanel(QFrame):
         more = QPushButton("更多")
         more.setObjectName("TextButton")
         menu = QMenu(more)
-        self.gold_mod_action = menu.addAction("生成金币模组")
+        self.gold_mod_action = menu.addAction("生成局内金币模组（玩 MOD 模式）")
         self.gold_mod_action.triggered.connect(
             lambda: self.gold_mod_requested.emit(self.gold_mod_amount.value())
         )

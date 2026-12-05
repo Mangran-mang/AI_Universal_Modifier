@@ -1,11 +1,12 @@
 """生成《超级键盘侠》官方加载器可读取的本地金币模组。"""
 
-import json
 import sqlite3
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
+
+from universal_modifier.domain.models.game_mod import GameModPackage
+from universal_modifier.infrastructure.game.mods.mod_installer import ModInstaller
 
 DEFAULT_GOLD = 10_000
 MAX_GOLD = 999_999
@@ -93,49 +94,65 @@ def supports_gold_mod(game_directory: Path) -> bool:
         return False
 
 
-def install_gold_mod(game_directory: Path, gold: int, *, mods_directory: Path | None = None) -> Path:
+def gold_mod_package(gold: int) -> GameModPackage:
+    """构造局内金币模组包，返回模组包对象。"""
+    if type(gold) is not int or not 1 <= gold <= MAX_GOLD:
+        raise ValueError(f"请输入 1 到 {MAX_GOLD} 之间的整数。")
+    return GameModPackage(
+        folder=MOD_FOLDER,
+        display_name="AI 万能修改器 · 局内金币",
+        description="在「玩 MOD」模式选择「金币训练」，补充单人对局金币。",
+        owner=_OWNER,
+        files=((_SCRIPT_PATH.as_posix(), _LUA.replace("@GOLD_TARGET@", str(gold))),),
+    )
+
+
+def default_mods_directory() -> Path:
+    """返回游戏默认读取模组的目录。"""
+    return user_data_directory() / "Mods"
+
+
+def install_gold_mod(
+    game_directory: Path,
+    gold: int,
+    *,
+    mods_directory: Path | None = None,
+) -> Path:
     """生成新模组或更新已有的本项目模组，返回模组目录。"""
     if not supports_gold_mod(game_directory):
         raise ValueError("当前游戏目录无法识别为《超级键盘侠》。")
-    if type(gold) is not int or not 1 <= gold <= MAX_GOLD:
-        raise ValueError(f"请输入 1 到 {MAX_GOLD} 之间的整数。")
-    if mods_directory is None:
-        mods_directory = user_data_directory() / "Mods"
-    mods_directory.mkdir(parents=True, exist_ok=True)
-    destination = mods_directory / MOD_FOLDER
-    manifest_path = destination / "manifest.json"
-    script = _LUA.replace("@GOLD_TARGET@", str(gold))
+    package = gold_mod_package(gold)
+    return ModInstaller().install(
+        package,
+        mods_directory if mods_directory is not None else default_mods_directory(),
+    )
 
-    if destination.exists():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            manifest = None
-        if not isinstance(manifest, dict) or manifest.get("aium_owner") != _OWNER:
-            raise ValueError("模组目录已有同名内容，无法更新。")
-        script_path = destination / _SCRIPT_PATH
-        if not script_path.resolve().is_relative_to(mods_directory.resolve() / MOD_FOLDER):
-            raise ValueError("模组脚本路径已被重定向，无法更新。")
-        script_path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=mods_directory.parent) as temporary:
-            pending = Path(temporary) / script_path.name
-            pending.write_text(script, encoding="utf-8")
-            pending.replace(script_path)
-        return destination
 
-    # 在临时目录备齐文件之后再交给游戏加载器，避免读取半成品。
-    with TemporaryDirectory(dir=mods_directory.parent) as temporary:
-        staging = Path(temporary) / MOD_FOLDER
-        script_path = staging / _SCRIPT_PATH
-        script_path.parent.mkdir(parents=True)
-        script_path.write_text(script, encoding="utf-8")
-        manifest = {
-            "name": "AI 万能修改器 · 局内金币",
-            "description": "在「玩 MOD」模式选择「金币训练」，补充单人对局金币。",
-            "aium_owner": _OWNER,
-        }
-        (staging / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        staging.rename(destination)
-    return destination
+def uninstall_gold_mod(
+    game_directory: Path,
+    *,
+    mods_directory: Path | None = None,
+) -> bool:
+    """移除本工具安装的局内金币模组，返回是否真的删除。"""
+    if not supports_gold_mod(game_directory):
+        raise ValueError("当前游戏目录无法识别为《超级键盘侠》。")
+    package = gold_mod_package(1)
+    return ModInstaller().uninstall(
+        package,
+        mods_directory if mods_directory is not None else default_mods_directory(),
+    )
+
+
+def gold_mod_installed(
+    game_directory: Path,
+    *,
+    mods_directory: Path | None = None,
+) -> bool:
+    """判断本工具的局内金币模组是否已安装，返回布尔值。"""
+    if not supports_gold_mod(game_directory):
+        return False
+    package = gold_mod_package(1)
+    return ModInstaller().is_installed(
+        package,
+        mods_directory if mods_directory is not None else default_mods_directory(),
+    )

@@ -32,7 +32,11 @@ class CampaignGoldWorker(QThread):
             self.message = (
                 "已还原原版开局金币。"
                 if self.amount is None
-                else f"普通对局基础金币已设为 {self.amount:,}。启动游戏并新开普通对局，角色加成另计。"
+                else (
+                    f"普通对局基础金币已设为 {self.amount:,}。"
+                    "启动游戏并新开普通对局时按这个数发放，角色加成另计；"
+                    "当前对局里的余额不受影响。"
+                )
             )
 
 
