@@ -46,7 +46,10 @@ from universal_modifier.domain.models.game_support import (
     GameSupportReport,
     SupportVerdict,
 )
-from universal_modifier.domain.models.locator import LocatorCandidate
+from universal_modifier.domain.models.locator import (
+    LocatorCandidate,
+    ModuleOffsetLocator,
+)
 from universal_modifier.domain.models.memory_scan import (
     MAX_REFINEMENT_CANDIDATES,
     MemoryValueType,
@@ -92,7 +95,7 @@ from universal_modifier.domain.ports.modifier import (
 MAX_BINDING_ADDRESSES = 1
 MAX_SCAN_RESULTS = 200000
 DEFAULT_SCAN_RESULTS = MAX_SCAN_RESULTS
-MAX_POINTER_SCAN_ADDRESSES = 2
+MAX_POINTER_SCAN_ADDRESSES = 3
 # 本工具安装的模组统一用这个归属标识，卸载时靠它确认不是别人的内容。
 MOD_OWNER = "ai-universal-modifier.game-mod"
 # 同一条路线连续失败到这次数，就不再接受同类调用，强制模型换路。
@@ -1604,20 +1607,27 @@ class GameToolService:
                 except (OSError, RuntimeError, ValueError):
                     game_locators = ()
                 locators = tuple(game_locators) + tuple(locators)
+            # 指针链比 AOB 更耐重启，只要目标不在模块内就优先搜链，
+            # 解析时按顺序取第一个成功的规则，因此把链放在前面。
+            inside_module = any(
+                isinstance(item, ModuleOffsetLocator) for item in locators
+            )
             if (
-                not locators
+                not inside_module
                 and callable(chain_builder)
                 and chain_scanned < MAX_POINTER_SCAN_ADDRESSES
             ):
                 chain_scanned += 1
                 try:
-                    locators = chain_builder(
+                    chains = chain_builder(
                         status.process_id,
                         address,
                         pointer_size_for(status),
                     )
                 except (OSError, RuntimeError, ValueError):
-                    locators = ()
+                    chains = ()
+                if chains:
+                    locators = tuple(chains) + tuple(locators)
             candidates.append(LocatorCandidate(address=address, locators=locators))
         return tuple(candidates)
 
