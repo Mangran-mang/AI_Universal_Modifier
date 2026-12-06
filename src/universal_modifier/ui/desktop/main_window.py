@@ -1,5 +1,6 @@
 """AI 万能修改器主窗口，按游戏管理独立会话。"""
 
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
@@ -629,6 +630,60 @@ class MainWindow(QMainWindow):
             self.show_session(updated, page)
         self.save_session_page(page)
 
+    @staticmethod
+    def intent_note(intent: str) -> str:
+        """把修改意图转成给模型的一句话，返回说明文本。"""
+        if intent == "persistent":
+            return (
+                "本次目标：做成可以反复使用的持久修改器，改完之后右侧应该有可复用的条目。"
+                "请优先选能生成稳定规则的路线；如果只能做单次改动，要明确告诉玩家做不到持久。"
+            )
+        if intent == "single":
+            return (
+                "本次目标：只改这一次，不要求持久化。改完当场生效即可，"
+                "不用为了跨重启而额外折腾，也不要让玩家多重启游戏。"
+            )
+        return ""
+
+    def _compose_agent_input(self, text: str, page: GameSessionPage, intent: str) -> str:
+        """把意图、存档对照和玩家原话拼成一条输入，返回文本。"""
+        parts: list[str] = []
+        note = self.intent_note(intent)
+        if note:
+            parts.append(note)
+        if page.save_observation:
+            parts.append(f"本次对局最近一次只读存档对照：{page.save_observation}。")
+        parts.append(f"玩家消息：{text}")
+        return "\n".join(parts)
+
+    def _ensure_modification_intent(self, page: GameSessionPage) -> str | None:
+        """第一次修改前问玩家要持久还是单次，返回选择或空值表示取消。"""
+        if page.modification_intent:
+            return page.modification_intent
+        if os.environ.get("QT_QPA_PLATFORM", "") == "offscreen":
+            # 离屏运行（自动化测试、无界面环境）时不做交互，按持久化处理
+            page.modification_intent = "persistent"
+            return page.modification_intent
+        box = QMessageBox(self)
+        box.setWindowTitle("这次要怎么做？")
+        box.setText("先确认一次，后面就不用反复说明了")
+        box.setInformativeText(
+            "做成持久修改器：生成能反复使用的条目，可能要重启游戏核对一次。\n"
+            "只改这一次：直接改当前数值，重启或换局后失效。"
+        )
+        persistent = box.addButton("做成持久修改器", QMessageBox.ButtonRole.AcceptRole)
+        single = box.addButton("只改这一次", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("先不改", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is persistent:
+            page.modification_intent = "persistent"
+        elif clicked is single:
+            page.modification_intent = "single"
+        else:
+            return None
+        return page.modification_intent
+
     def handle_user_message(self, text: str) -> None:
         """在后台启动当前游戏的 AI 对话，更新完成后返回空。"""
         page = self.current_session
@@ -668,6 +723,11 @@ class MainWindow(QMainWindow):
             self._agent_sessions[workspace.id] = agent_session
             self._append_resume_hint(page, agent_session)
 
+        intent = self._ensure_modification_intent(page)
+        if intent is None:
+            self.status_label.setText("已取消本次修改")
+            return
+
         if page.modifier_panel.current_definition is None:
             page.modifier_panel.show_pending(text)
         page.chat_panel.set_busy(True, "正在理解目标并查找游戏数据，请稍等……")
@@ -675,10 +735,7 @@ class MainWindow(QMainWindow):
 
         worker = AgentChatWorker(
             session=agent_session,
-            user_input=(
-                f"本次对局最近一次只读存档对照：{page.save_observation}。\n玩家消息：{text}"
-                if page.save_observation else text
-            ),
+            user_input=self._compose_agent_input(text, page, intent),
             settings=self._settings,
             api_key=api_key,
             async_runner=self._async_runner,
@@ -748,6 +805,8 @@ class MainWindow(QMainWindow):
             )
             return
         workspace = page.workspace
+        # 新对局意味着新目标，重新问一次要持久还是单次
+        page.modification_intent = ""
         session = self._agent_sessions.get(workspace.id)
         if session is None:
             try:

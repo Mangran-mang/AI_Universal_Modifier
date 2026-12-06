@@ -34,6 +34,9 @@ class GameSessionPage(QWidget):
         self.workspace = workspace
         self.save_baseline: dict[str, str] | None = None
         self.save_observation = ""
+        # 本次任务的修改意图：persistent（做成可复用修改器）/ single（只改一次）。
+        # 由界面在第一次修改前问一次，之后一直沿用，避免反复口头解释。
+        self.modification_intent = ""
         self.context_messages = context_messages
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)

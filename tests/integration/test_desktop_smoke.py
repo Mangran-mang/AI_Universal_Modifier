@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
@@ -428,16 +429,53 @@ class DesktopSmokeTest(unittest.TestCase):
         second_window.chat_panel.send_current_message()
         self.wait_for_agent(second_window)
         session = second_window._agent_sessions[workspace.id]
-        self.assertEqual(session.restored_messages, [
-            ("我想修改金币", True),
-            ("已收到：我想修改金币", False),
-        ])
+        # 现在输入里会带一行本次意图说明，这里只核对玩家原话仍在
+        self.assertEqual(len(session.restored_messages), 2)
+        self.assertEqual(session.restored_messages[0], ("我想修改金币", True))
+        self.assertIn("我想修改金币", session.restored_messages[1][0])
         second_window.chat_panel.reset_memory_action.trigger()
         self.assertEqual(session.restored_messages, [])
         second_window.close()
         saved = archive.load_sessions()[0]
         self.assertEqual(archive.context_from_saved(saved), ())
         self.assertIn("现在有 500", [message.content for message in saved.messages])
+
+    def test_input_hides_placeholder_while_ime_is_composing(self) -> None:
+        """检查输入法组词时占位提示立即收起，取消组词后恢复。"""
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        panel.show()
+        QTest.qWait(20)
+        original = panel.input.placeholderText()
+        self.assertTrue(original)
+        app = QApplication.instance()
+        self.assertIsNotNone(app)
+
+        app.sendEvent(panel.input, QInputMethodEvent("jinbi", []))
+        self.assertEqual(panel.input.placeholderText(), "")
+
+        app.sendEvent(panel.input, QInputMethodEvent("", []))
+        self.assertEqual(panel.input.placeholderText(), original)
+
+        committed = QInputMethodEvent("", [])
+        committed.setCommitString("金币", 0, 0)
+        app.sendEvent(panel.input, committed)
+        self.assertEqual(panel.input.toPlainText(), "金币")
+
+    def test_thinking_bubble_shows_elapsed_seconds(self) -> None:
+        """检查「思考中」气泡每秒刷新等待时长，结束后停止计时。"""
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        panel.show()
+        panel.begin_stream()
+        body = panel._stream_body
+        self.assertIsNotNone(body)
+        self.assertIn("0 秒", body.toPlainText())
+        self.assertTrue(panel.thinking_timer.isActive())
+        QTest.qWait(1200)
+        self.assertIn("1 秒", body.toPlainText())
+        panel.finish_stream("已经完成")
+        self.assertFalse(panel.thinking_timer.isActive())
 
     def test_chat_scrolls_to_latest_after_restore_and_stream_layout(self) -> None:
         panel = ChatPanel()
