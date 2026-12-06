@@ -43,3 +43,10 @@ desktop.ini
 
 # 真机排查时生成的候选快照
 _live_state.json
+
+# 一次性排查脚本与临时产物，不随仓库分发
+封锁游戏联网.bat
+解除游戏联网封锁.bat
+_*.log
+_*.png
+_*.json
