@@ -23,6 +23,7 @@ from universal_modifier.application.services.route_planner import (
     plan_route,
     route_catalogue,
 )
+from universal_modifier.application.services.web_search_service import WebSearchService
 from universal_modifier.infrastructure.game.analysis.external_tools import (
     detect_available,
     detect_mod_support,
@@ -230,6 +231,7 @@ class GameToolService:
         data_directory: Path | None = None,
         analysis: AnalysisService | None = None,
         preferences: UserPreferenceStore | None = None,
+        search: WebSearchService | None = None,
     ) -> None:
         """注入游戏、运行时、内存、经验库和可选后端，初始化后返回空。"""
         self.workspace = workspace
@@ -248,6 +250,7 @@ class GameToolService:
         self._data_directory = data_directory
         self._analysis = analysis
         self._preferences = preferences
+        self._search = search
         self._inspected = False
         self._planned = False
         self._route_failures: dict[str, int] = {}
@@ -305,6 +308,24 @@ class GameToolService:
     def data_directory(self) -> Path | None:
         """返回本工具的数据目录，未配置时返回空值。"""
         return self._data_directory
+
+    def search_game_info(self, query: str, limit: int = 5) -> str:
+        """检索游戏的公开资料，返回整理后的文本。"""
+        if self._search is None or not self._search.available:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前没有可用的联网检索能力",
+                "跳过查资料，按引擎惯例判断类型，并用游戏内实际数值验证",
+            )
+        try:
+            results = self._search.search(query, limit)
+        except (ValueError, OSError) as error:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                str(error),
+                "联网不可用，跳过查资料，直接用引擎惯例判断类型",
+            ) from None
+        return WebSearchService.format_results(query, results)
 
     def game_support(self) -> GameSupportReport:
         """判断当前游戏是否属于支持范围，返回可行性结论。"""

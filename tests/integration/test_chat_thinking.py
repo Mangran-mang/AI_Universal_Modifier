@@ -40,11 +40,12 @@ class ChatThinkingTest(unittest.TestCase):
         self.assertFalse(RENDER_STREAM_LIVE, "默认不应边生成边显示")
         panel = ChatPanel()
         panel.begin_stream()
-        self.assertEqual(panel._stream_body.toPlainText(), THINKING_TEXT)
+        # 占位文案后面可能跟着等待秒数，这里只断言前缀
+        self.assertTrue(panel._stream_body.toPlainText().startswith(THINKING_TEXT))
 
         panel.append_stream("金币当前是 212")
         panel.flush_stream()
-        self.assertEqual(panel._stream_body.toPlainText(), THINKING_TEXT)
+        self.assertTrue(panel._stream_body.toPlainText().startswith(THINKING_TEXT))
 
         body = panel._stream_body
         panel.finish_stream("金币当前是 212，想改成多少？")

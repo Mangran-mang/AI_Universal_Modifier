@@ -10,9 +10,12 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 
-from universal_modifier.infrastructure.config.model_settings import ModelSettings
+from universal_modifier.infrastructure.config.model_settings import (
+    CONTEXT_MESSAGE_HARD_LIMIT,
+    ModelSettings,
+)
 from universal_modifier.domain.models.modifier import ModifierDefinition
-from universal_modifier.domain.models.session_archive import MAX_CONTEXT_MESSAGE_CHARS, MAX_CONTEXT_MESSAGES
+from universal_modifier.domain.models.session_archive import MAX_CONTEXT_MESSAGE_CHARS
 from universal_modifier.bootstrap.tool_container import GameToolkit
 
 # 各家模型把推理内容放在不同字段里，统一在这里识别。
@@ -49,6 +52,7 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 3. 系统提示末尾可能已经自动带出相关经验和失败记录，有就先按它判断，不必重复检索。需要更多细节或想看已启用的社区经验包时，再调用 recall_modification_lessons 补充。优先采用匹配游戏、版本和生效时机的实测经验。向玩家说明适用条件和已有验证，区分历史记录与本次操作。失败记录只适用于当时试过的路线。通用经验提供验证方法；社区经验只作参考。
 4. **扫描前先判断这个数值是什么类型，再动手**，不要一上来就用 auto 盲试：
    - 先看已有信息：游戏引擎惯例（Godot 的 int 是 64 位、Unity 的数值多为 float 或 int32、LÖVE/Lua 多为 double）、你对该游戏或同类游戏的已知事实、recall_modification_lessons 里同款游戏的记录；
+   - 拿不准时先调用 search_game_info 查这个游戏的公开资料（wiki、社区帖、别人写的修改器说明），重点找"货币/资源是什么类型""存档在哪""有没有已知改法"。查到线索就按线索定类型，但必须在游戏里用实际数值验证，网上的话只能当参考；查不到或没网，就按引擎惯例先试；
    - 有把握就直接在 value_type 里指定该类型，并告诉玩家你按什么判断的；
    - 没把握时说明只能先按引擎首选类型试，失败再换；
    - 判断依据要讲给玩家听（例如"这游戏是 Godot，整数一般 64 位"），不要输出技术术语堆砌。
@@ -86,6 +90,31 @@ class AgentTurnResult:
     modifier: ModifierDefinition | None = None
 
 
+def chat_model_options(settings: ModelSettings, api_key: str) -> dict[str, Any]:
+    """把用户设置转成 ChatOpenAI 参数，返回关键字字典。
+
+    思考开关和强度只有 DeepSeek 认识，其他 OpenAI 兼容服务收到未知字段会报错，
+    所以只对 DeepSeek 预设下发；自定义模型保持完全由用户控制。
+    """
+    options: dict[str, Any] = {
+        "model": settings.model_name,
+        "api_key": api_key,
+        "base_url": settings.base_url,
+        "timeout": 120,
+        "max_retries": 1,
+    }
+    if settings.max_output_tokens > 0:
+        options["max_tokens"] = settings.max_output_tokens
+    if settings.preset_id.startswith("deepseek"):
+        extra_body: dict[str, Any] = {
+            "thinking": {"type": "enabled" if settings.thinking_enabled else "disabled"}
+        }
+        if settings.thinking_enabled:
+            extra_body["reasoning_effort"] = settings.reasoning_effort
+        options["extra_body"] = extra_body
+    return options
+
+
 def default_agent_builder(
     settings: ModelSettings,
     api_key: str,
@@ -100,13 +129,7 @@ def default_agent_builder(
         raise ValueError("还没有配置 API Key，请先在模型设置中填写")
     if not settings.base_url:
         raise ValueError("模型接口地址为空，请先在模型设置中填写")
-    model = ChatOpenAI(
-        model=settings.model_name,
-        api_key=api_key,
-        base_url=settings.base_url,
-        timeout=120,
-        max_retries=1,
-    )
+    model = ChatOpenAI(**chat_model_options(settings, api_key))
     system_prompt = SYSTEM_PROMPT
     if extra_context.strip():
         system_prompt = f"{SYSTEM_PROMPT}\n\n{extra_context.strip()}"
@@ -159,9 +182,12 @@ class GameAgentSession:
         return self._toolkit.service.start_new_run()
 
     def restore_visible_history(self, messages: Sequence[tuple[str, bool]]) -> None:
-        """从界面存档恢复最近可见对话，完成后返回空。"""
+        """从界面存档恢复最近可见对话，完成后返回空。
+
+        这里按硬上限恢复，实际带多少条由本轮模型设置决定。
+        """
         self._history = []
-        for text, is_user in messages[-MAX_CONTEXT_MESSAGES:]:
+        for text, is_user in messages[-CONTEXT_MESSAGE_HARD_LIMIT:]:
             content = text.strip()[:MAX_CONTEXT_MESSAGE_CHARS]
             if not content:
                 continue
@@ -197,13 +223,15 @@ class GameAgentSession:
         if not text:
             raise ValueError("请输入你想修改的内容")
         existing_ids = {item.id for item in self._toolkit.service.list_modifiers()}
+        # 每轮带入的历史条数由用户在模型设置里决定，避免长对话把工具结果挤出窗口。
+        limit = max(2, min(settings.context_messages, CONTEXT_MESSAGE_HARD_LIMIT))
         agent = self._agent_builder(
             settings,
             api_key,
             self._toolkit.tools,
             self._memory_context(text),
         )
-        input_messages = [*self._history, HumanMessage(content=text)]
+        input_messages = [*self._history[-limit:], HumanMessage(content=text)]
         if on_token is not None and hasattr(agent, "astream"):
             reply = await self._stream_agent(
                 agent,
@@ -232,7 +260,7 @@ class GameAgentSession:
             HumanMessage(content=text[:MAX_CONTEXT_MESSAGE_CHARS]),
             AIMessage(content=reply[:MAX_CONTEXT_MESSAGE_CHARS]),
         ))
-        self._history = self._history[-MAX_CONTEXT_MESSAGES:]
+        self._history = self._history[-limit:]
         return AgentTurnResult(reply=reply, modifier=new_modifier)
 
     async def _stream_agent(

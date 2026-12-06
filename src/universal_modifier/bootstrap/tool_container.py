@@ -8,7 +8,11 @@ from langchain_core.tools import BaseTool
 from universal_modifier.application.services.diagnostic_service import DiagnosticService
 from universal_modifier.application.services.analysis_service import AnalysisService
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
+from universal_modifier.application.services.web_search_service import WebSearchService
 from universal_modifier.infrastructure.game.analysis.unitypy_backend import UnityPyBackend
+from universal_modifier.infrastructure.search.bing import BingSearch
+from universal_modifier.infrastructure.search.composite import CompositeSearch
+from universal_modifier.infrastructure.search.duckduckgo import DuckDuckGoSearch
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
 )
@@ -109,6 +113,9 @@ def build_game_toolkit(
         preferences=JsonUserPreferenceRepository(data_root),
         data_directory=data_root,
         analysis=AnalysisService((UnityPyBackend(),)),
+        search=WebSearchService(
+            CompositeSearch((BingSearch(), DuckDuckGoSearch()))
+        ),
     )
     budget = ToolBudget()
     return GameToolkit(

@@ -374,6 +374,21 @@ def create_game_tools(
             "没装的工具不要假装能用；需要时告诉玩家去装，并给出上面的用法",
         )
 
+    @tool("search_game_info")
+    @budgeted(budget, "search_game_info")
+    def search_game_info(query: str) -> str:
+        """联网检索游戏的公开资料：wiki、社区讨论、别人写的修改器说明。扫描前用它确认这个数值是什么类型、存档在哪、有没有已知的修改方法。返回标题、摘要和链接。网上的说法只作线索，必须用游戏内实际数值验证。"""
+        try:
+            text = service.search_game_info(query)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            text,
+            "把检索到的线索和你的判断讲给玩家听，但不要当成已验证结论；"
+            "查不到就按引擎惯例判断，然后照常扫描验证",
+        )
+
     @tool("inspect_asset_container")
     @budgeted(budget, "inspect_asset_container")
     def inspect_asset_container(
@@ -1051,6 +1066,7 @@ def create_game_tools(
         check_game_support,
         inspect_game,
         plan_route,
+        search_game_info,
         list_analysis_tools,
         inspect_asset_container,
         read_asset_text,
