@@ -563,6 +563,20 @@ def create_game_tools(
         scope_text = "通用方法" if record.scope is MethodScope.GENERAL else "游戏特例"
         return f"已保存{scope_text}，经验 ID：{record.id}"
 
+    @tool("remember_user_preference")
+    @budgeted(budget, "remember_user_preference")
+    def remember_user_preference(text: str) -> str:
+        """记录一条跨会话生效的用户长期偏好。只在玩家明确说「以后都这样」「每次都这样」「记住」时调用；一次性要求不要记录。text 用一句话写清玩家的要求。返回保存结果。"""
+        try:
+            record = service.remember_preference(text)
+        except (ValueError, RuntimeError, OSError) as error:
+            return error_message(error)
+        return format_tool_status(
+            ToolStatus.OK,
+            f"已记住：{record.text}",
+            "告诉玩家以后每次对话都会按这条要求处理，不需要再重复说明",
+        )
+
     @tool("scan_game_value")
     @budgeted(budget, "scan_game_value")
     def scan_game_value(value: str, value_type: str = "auto") -> str:
@@ -1047,6 +1061,7 @@ def create_game_tools(
         recall_modification_lessons,
         remember_modification_lesson,
         remember_failure,
+        remember_user_preference,
         scan_game_value,
         refine_scan,
         read_scan,

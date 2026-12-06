@@ -5,7 +5,6 @@ import math
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -13,6 +12,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedLayout,
     QVBoxLayout,
@@ -27,6 +27,26 @@ from universal_modifier.domain.models.modifier import (
     ModifierValueType,
     PersistenceStatus,
 )
+from universal_modifier.ui.desktop.symbols import symbol
+from universal_modifier.ui.desktop.theme import active_palette
+
+# 持久化状态到徽章语义级别的映射：让用户一眼看出这个修改器靠不靠谱。
+_PERSISTENCE_LEVEL = {
+    PersistenceStatus.STABLE: "success",
+    PersistenceStatus.VERIFYING: "warning",
+    PersistenceStatus.CANDIDATE: "warning",
+    PersistenceStatus.TEMPORARY: "neutral",
+    PersistenceStatus.EXPIRED: "danger",
+}
+
+# 持久化状态对应的图标名。
+_PERSISTENCE_ICON = {
+    PersistenceStatus.STABLE: "shield",
+    PersistenceStatus.VERIFYING: "clock",
+    PersistenceStatus.CANDIDATE: "clock",
+    PersistenceStatus.TEMPORARY: "process",
+    PersistenceStatus.EXPIRED: "alert",
+}
 
 
 class ScalarInput(QLineEdit):
@@ -78,12 +98,16 @@ class ModifierPanel(QFrame):
         self.current_definition: ModifierDefinition | None = None
         self.effect_check_id: str | None = None
         outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(17, 22, 17, 16)
-        outer_layout.setSpacing(12)
+        outer_layout.setContentsMargins(20, 22, 20, 18)
+        outer_layout.setSpacing(14)
 
+        heading = QHBoxLayout()
+        heading.setSpacing(8)
         title = QLabel("我的修改器")
         title.setObjectName("InspectorTitle")
-        outer_layout.addWidget(title)
+        heading.addWidget(title)
+        heading.addStretch(1)
+        outer_layout.addLayout(heading)
         self.gold_mod_card = self._create_gold_mod_card()
         self.gold_mod_card.hide()
         outer_layout.addWidget(self.gold_mod_card)
@@ -165,11 +189,17 @@ class ModifierPanel(QFrame):
         """创建尚未生成修改器时的页面，并返回页面组件。"""
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addStretch(1)
+        icon = QLabel()
+        icon.setPixmap(symbol("wrench", 44))
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon)
+        layout.addSpacing(14)
         title = QLabel("还没有修改器")
         title.setObjectName("EmptyTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        description = QLabel("选择游戏并告诉 AI 修改目标，\n生成的修改器会出现在这里。")
+        description = QLabel("在左侧说出你想改的数值，\n生成的修改器会出现在这里。")
         description.setObjectName("Muted")
         description.setAlignment(Qt.AlignmentFlag.AlignCenter)
         description.setWordWrap(True)
@@ -183,16 +213,25 @@ class ModifierPanel(QFrame):
         """创建等待分析页面，并返回页面及其说明标签。"""
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
         card = QFrame()
         card.setObjectName("PendingCard")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(16, 16, 16, 16)
+        card_layout.setContentsMargins(18, 18, 18, 18)
+        card_layout.setSpacing(10)
+        heading = QHBoxLayout()
+        heading.setSpacing(8)
+        icon = QLabel()
+        icon.setPixmap(symbol("sparkle", 18))
+        heading.addWidget(icon)
         title = QLabel("已记录修改目标")
         title.setObjectName("SelectionName")
+        heading.addWidget(title)
+        heading.addStretch(1)
+        card_layout.addLayout(heading)
         text = QLabel()
         text.setObjectName("Muted")
         text.setWordWrap(True)
-        card_layout.addWidget(title)
         card_layout.addWidget(text)
         layout.addWidget(card)
         layout.addStretch(1)
@@ -202,57 +241,96 @@ class ModifierPanel(QFrame):
         """创建动态修改器表单页面，并返回页面组件。"""
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
         self.modifier_name = QLabel()
         self.modifier_name.setObjectName("SectionTitle")
         self.modifier_name.setWordWrap(True)
         layout.addWidget(self.modifier_name)
+
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 0, 0, 0)
+        badge_row.setSpacing(6)
+        self.badge_icon = QLabel()
+        self.badge_icon.setFixedSize(16, 16)
+        self.badge_icon.setScaledContents(True)
+        badge_row.addWidget(self.badge_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         self.persistence_badge = QLabel()
-        self.persistence_badge.setObjectName("GameTip")
-        self.persistence_badge.setWordWrap(True)
-        layout.addWidget(self.persistence_badge)
+        self.persistence_badge.setObjectName("StatusBadge")
+        # 徽章保持单行，避免在窄面板里折成两行破坏对齐。
+        self.persistence_badge.setWordWrap(False)
+        self.persistence_badge.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        badge_row.addWidget(self.persistence_badge)
+        badge_row.addStretch(1)
+        layout.addLayout(badge_row)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget()
         container.setObjectName("FieldContainer")
-        self.form_layout = QFormLayout(container)
-        self.form_layout.setContentsMargins(0, 6, 4, 6)
-        self.form_layout.setSpacing(12)
+        self.form_layout = QVBoxLayout(container)
+        self.form_layout.setContentsMargins(0, 2, 4, 2)
+        self.form_layout.setSpacing(10)
         scroll.setWidget(container)
         layout.addWidget(scroll, 1)
+
         self.runtime_tip = QLabel("肉鸽类游戏请先进入一局游戏，再点击应用修改。")
         self.runtime_tip.setObjectName("GameTip")
         self.runtime_tip.setWordWrap(True)
         layout.addWidget(self.runtime_tip)
-        self.validate_button = QPushButton("重启后验证并恢复")
-        self.validate_button.setObjectName("SmallButton")
-        self.validate_button.clicked.connect(self.validation_requested.emit)
-        self.validate_button.hide()
-        layout.addWidget(self.validate_button)
 
-        self.effect_check = QWidget()
+        self.effect_check = QFrame()
+        self.effect_check.setObjectName("NoteCard")
         effect_layout = QVBoxLayout(self.effect_check)
-        effect_layout.setContentsMargins(0, 0, 0, 0)
-        prompt = QLabel("请回到游戏实际使用一次这项数值，再确认效果。")
+        effect_layout.setContentsMargins(14, 12, 14, 12)
+        effect_layout.setSpacing(10)
+        prompt = QLabel("回到游戏实际用一次这项数值，再确认效果。")
+        prompt.setObjectName("Muted")
         prompt.setWordWrap(True)
         effect_layout.addWidget(prompt)
         choices = QHBoxLayout()
-        for label, effective in (("游戏内已生效", True), ("无效果", False)):
+        choices.setSpacing(8)
+        for label, effective, icon_name in (
+            ("游戏内已生效", True, "check"),
+            ("没有效果", False, "alert"),
+        ):
             button = QPushButton(label)
             button.setObjectName("SmallButton")
-            button.clicked.connect(lambda _checked, selected=effective: self.effect_reported.emit(selected))
+            button.setIcon(symbol(icon_name, 14))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(
+                lambda _checked, selected=effective: self.effect_reported.emit(selected)
+            )
             choices.addWidget(button)
+        choices.addStretch(1)
         effect_layout.addLayout(choices)
         self.effect_check.hide()
         layout.addWidget(self.effect_check)
 
+        self.validate_button = QPushButton("重启后验证并恢复")
+        self.validate_button.setObjectName("SecondaryButton")
+        self.validate_button.setIcon(symbol("shield", 15))
+        self.validate_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.validate_button.clicked.connect(self.validation_requested.emit)
+        self.validate_button.hide()
+        layout.addWidget(self.validate_button)
+
         self.apply_button = QPushButton("一键应用全部修改")
         self.apply_button.setObjectName("PrimaryButton")
+        self.apply_button.setIcon(symbol("sparkle", 15, active_palette().on_accent))
+        self.apply_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.apply_button.clicked.connect(self.emit_values)
         layout.addWidget(self.apply_button)
 
         self.lock_button = QPushButton("锁定这些数值")
-        self.lock_button.setObjectName("SmallButton")
+        self.lock_button.setObjectName("SecondaryButton")
         self.lock_button.setCheckable(True)
+        self.lock_button.setIcon(symbol("unlock", 15))
+        self.lock_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lock_button.setToolTip(
             "游戏把数值改回去时自动重写，适合每次刷新都会重置的游戏"
         )
@@ -261,16 +339,28 @@ class ModifierPanel(QFrame):
         return page
 
     def _on_lock_toggled(self, checked: bool) -> None:
-        """切换锁定时更新按钮文案并通知界面，完成后返回空。"""
-        self.lock_button.setText(
-            "🔒 锁定中，正在持续保持" if checked else "锁定这些数值"
-        )
+        """切换锁定时更新按钮文案和图标并通知界面，完成后返回空。"""
+        self.lock_button.setText("锁定中，正在持续保持" if checked else "锁定这些数值")
+        self.lock_button.setIcon(symbol("lock" if checked else "unlock", 15))
         self.lock_changed.emit(checked)
 
     @property
     def is_locked(self) -> bool:
         """返回当前是否处于锁定状态。"""
         return self.lock_button.isChecked()
+
+    def refresh_icons(self) -> None:
+        """按当前主题重建面板内的图标，刷新完成后返回空。"""
+        palette = active_palette()
+        self.validate_button.setIcon(symbol("shield", 15))
+        self.apply_button.setIcon(symbol("sparkle", 15, palette.on_accent))
+        self.lock_button.setIcon(
+            symbol("lock" if self.lock_button.isChecked() else "unlock", 15)
+        )
+        self.campaign_button.setIcon(symbol("check", 15, palette.on_accent))
+        definition = self.current_definition
+        if definition is not None:
+            self._sync_badge_icon(definition.persistence_status)
 
     def unlock(self) -> None:
         """取消锁定，未锁定时返回空。"""
@@ -320,6 +410,7 @@ class ModifierPanel(QFrame):
             item = self.form_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self.editors.clear()
         self.field_buttons.clear()
@@ -327,21 +418,41 @@ class ModifierPanel(QFrame):
         self.show_effect_check(None)
 
     def _create_field_row(self, field: ModifierField, editor: QWidget) -> QWidget:
-        """创建带单项修改按钮的字段行，返回行组件。"""
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        layout.addWidget(editor, 1)
+        """创建带单项修改按钮的字段卡片，返回卡片组件。"""
+        card = QFrame()
+        card.setObjectName("FieldCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 13)
+        layout.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        label = QLabel(field.label)
+        label.setObjectName("FieldLabel")
+        header.addWidget(label)
+        header.addStretch(1)
+        if field.description:
+            hint = QLabel(field.description)
+            hint.setObjectName("Hint")
+            hint.setWordWrap(True)
+            header.addWidget(hint, 1)
+        layout.addLayout(header)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(8)
+        controls.addWidget(editor, 1)
         button = QPushButton("修改")
         button.setObjectName("SmallButton")
-        button.setFixedSize(48, 26)
+        button.setFixedSize(56, 30)
         button.setProperty("fieldKey", field.key)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.clicked.connect(self.emit_single_value)
-        layout.addWidget(button)
+        controls.addWidget(button)
         self.field_buttons[field.key] = button
-        return row
+        layout.addLayout(controls)
+        return card
 
     def show_definition(self, definition: ModifierDefinition) -> None:
         """根据修改器定义动态生成表单，更新完成后返回空。"""
@@ -350,7 +461,7 @@ class ModifierPanel(QFrame):
         text = definition.persistence_text()
         if definition.last_error:
             text = f"{text} · 上次检查未成功"
-        self.persistence_badge.setText(text)
+        self._apply_badge(definition.persistence_status, text)
         self.persistence_badge.show()
         persistent = definition.persistence_status in {
             PersistenceStatus.CANDIDATE,
@@ -370,10 +481,9 @@ class ModifierPanel(QFrame):
         )
         for field in definition.fields:
             editor = self._create_editor(field)
-            if field.description:
-                editor.setToolTip(field.description)
             self.editors[field.key] = editor
-            self.form_layout.addRow(field.label, self._create_field_row(field, editor))
+            self.form_layout.addWidget(self._create_field_row(field, editor))
+        self.form_layout.addStretch(1)
         self.current_definition = definition
         self.set_apply_busy(False)
         self.status_label.setText(
@@ -383,6 +493,25 @@ class ModifierPanel(QFrame):
             else "这项试用无效果，请继续向 AI 提供游戏画面上的当前数值。"
         )
         self.stack.setCurrentWidget(self.form_page)
+
+    def _apply_badge(self, status: PersistenceStatus, text: str) -> None:
+        """按持久化状态刷新徽章的语义色和文字，刷新后返回空。"""
+        self.persistence_badge.setText(text)
+        self.persistence_badge.setProperty("level", _PERSISTENCE_LEVEL[status])
+        self.persistence_badge.style().unpolish(self.persistence_badge)
+        self.persistence_badge.style().polish(self.persistence_badge)
+        self._sync_badge_icon(status)
+
+    def _sync_badge_icon(self, status: PersistenceStatus) -> None:
+        """按状态和当前主题重建徽章前的图标，刷新完成后返回空。"""
+        palette = active_palette()
+        color = {
+            "success": palette.success,
+            "warning": palette.warning,
+            "danger": palette.danger,
+            "neutral": palette.text_secondary,
+        }[_PERSISTENCE_LEVEL[status]]
+        self.badge_icon.setPixmap(symbol(_PERSISTENCE_ICON[status], 14, color))
 
     def show_effect_check(self, check_id: str | None) -> None:
         self.effect_check_id = check_id

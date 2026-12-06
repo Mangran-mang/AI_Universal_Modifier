@@ -46,8 +46,8 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 工作规则：
 1. 按本机支持检测处理玩家选择的本地单人玩法。游戏含有可选联网功能时，按已指定的单人模式继续。支持检测明确拒绝时停止。
 2. 新任务先调用 inspect_game、plan_route。plan_route 返回的是可选清单而不是命令：可以任选一条、组合多条，清单外有更合适的做法也可以直接试。只有支持检测明确拒绝（反作弊）时才停止。直接使用玩家已给出的目标和画面数值，只补问当前步骤缺的信息。不要询问是网游还是单机、是否断网或是否坚持继续。云服务组件、一次写入无效、存档没有明文字段，都不能证明余额归属服务器。旧对话里的这种推断不要沿用。
-3. 新目标在选定路线前调用 recall_modification_lessons，用目标关键词（如“金币”）检索。优先采用匹配游戏、版本和生效时机的实测经验。向玩家说明适用条件和已有验证，区分历史记录与本次操作。失败记录只适用于当时试过的路线。通用经验提供验证方法；社区经验只作参考。
-4. 用 scan_game_value 搜索玩家提供的当前数值，value_type 默认 auto。若有多个候选，请玩家回游戏自然改变一次数值，再用 refine_scan 筛选，直到唯一候选。
+3. 系统提示末尾可能已经自动带出相关经验和失败记录，有就先按它判断，不必重复检索。需要更多细节或想看已启用的社区经验包时，再调用 recall_modification_lessons 补充。优先采用匹配游戏、版本和生效时机的实测经验。向玩家说明适用条件和已有验证，区分历史记录与本次操作。失败记录只适用于当时试过的路线。通用经验提供验证方法；社区经验只作参考。
+4. 用 scan_game_value 搜索玩家提供的当前数值，value_type 默认 auto。若有多个候选，请玩家回游戏自然改变一次数值，再用 refine_scan 筛选，直到唯一候选。**筛选用的一定是刚才那个会话，不要在没 refine 的情况下另开新扫描**；refine 归零时工具会自动换数据类型重试，返回的"目标类型"可能已经变了，这是正常的。若换完所有类型仍归零，说明这个数值不是单一字段（可能是界面聚合值），或者对象已经被重建——这时不要再重复扫描，改问玩家能否在同一个界面里小幅增减，或直接考虑存档、资源、模组路线。
 5. 当前类型收敛到零候选时，核对数值和对局，再考虑更换数据类型。重复失败时检查是否还有本地存档路线。唯一候选可用 create_modifier 生成试用项，引导玩家在右侧试用。不要在聊天中展示地址或候选数量。
 6. 只有用户在最近一条消息里明确说出要改成什么数值时，才可以调用 apply_modifier；如果用户只是描述目标、没有给出具体数字，先请他说出想要的数值，不要猜。
 7. 写入读回后，请玩家在游戏里实际购买、消耗或使用一次，并在右侧确认效果。无效果时换路线或重新定位。只有玩家确认实际生效才可记录成功经验。持久定位仍需通过重启验证。
@@ -67,9 +67,10 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 16. 存档是 .db 或 .sqlite 文件时，先用 inspect_sqlite 看表结构和可改字段。如果结论是只有二进制字段，直接告诉玩家通用工具改不了，不要尝试。确实有普通数值字段时，按 read_sqlite_field → preview_sqlite_change → apply_sqlite_change 顺序执行，key_column 一般填 rowid，key_value 用真实读到的键值，不能编。
 17. 玩家说“接着上次继续”、对话提示上次的扫描还留着，或你上一轮让玩家改变数值而他已提供新值时，调用 resume_last_scan 获取当前有效的扫描会话。已有新值就用它继续筛选，否则先询问新值。只有确认没有可继续的扫描时才考虑新扫描。
 18. 玩家只能“照常玩，然后告诉我现在是多少”。任何情况下都不要要求玩家把游戏里的数值调整成某个特定数字，也不要一次问多个数值。每轮只需要一个信息：现在显示的是多少。
+19. 只有玩家明确说「以后都这样」「每次都这样」「记住」这类跨会话要求时，才调用 remember_user_preference 记录。一次性要求不要记录，也不要替玩家总结他没说过的偏好。
 """
 
-AgentBuilder = Callable[[ModelSettings, str, Sequence[BaseTool]], Any]
+AgentBuilder = Callable[[ModelSettings, str, Sequence[BaseTool], str], Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,8 +85,12 @@ def default_agent_builder(
     settings: ModelSettings,
     api_key: str,
     tools: Sequence[BaseTool],
+    extra_context: str = "",
 ) -> Any:
-    """根据模型设置创建 LangChain Agent，返回可调用智能体。"""
+    """根据模型设置创建 LangChain Agent，返回可调用智能体。
+
+    extra_context 是每轮自动带出的历史记录和用户偏好，为空时只使用固定系统提示。
+    """
     if not api_key.strip():
         raise ValueError("还没有配置 API Key，请先在模型设置中填写")
     if not settings.base_url:
@@ -97,10 +102,13 @@ def default_agent_builder(
         timeout=120,
         max_retries=1,
     )
+    system_prompt = SYSTEM_PROMPT
+    if extra_context.strip():
+        system_prompt = f"{SYSTEM_PROMPT}\n\n{extra_context.strip()}"
     return create_agent(
         model=model,
         tools=list(tools),
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=system_prompt,
     )
 
 
@@ -184,7 +192,12 @@ class GameAgentSession:
         if not text:
             raise ValueError("请输入你想修改的内容")
         existing_ids = {item.id for item in self._toolkit.service.list_modifiers()}
-        agent = self._agent_builder(settings, api_key, self._toolkit.tools)
+        agent = self._agent_builder(
+            settings,
+            api_key,
+            self._toolkit.tools,
+            self._memory_context(text),
+        )
         input_messages = [*self._history, HumanMessage(content=text)]
         if on_token is not None and hasattr(agent, "astream"):
             reply = await self._stream_agent(
@@ -249,6 +262,17 @@ class GameAgentSession:
                 if text:
                     on_token(text)
         return self._final_reply(final_messages)
+
+    def _memory_context(self, user_input: str) -> str:
+        """读取本轮相关经验和用户偏好，返回要拼进系统提示的文本。"""
+        builder = getattr(self._toolkit.service, "build_memory_context", None)
+        if not callable(builder):
+            return ""
+        try:
+            return builder(user_input)
+        except (ValueError, RuntimeError, OSError):
+            # 记忆读取失败不能阻断本轮对话，退化成没有历史记录。
+            return ""
 
     def _log_agent_error(self, error: BaseException) -> None:
         """把 Agent 异常交给支持日志的回调，记录后返回空。"""

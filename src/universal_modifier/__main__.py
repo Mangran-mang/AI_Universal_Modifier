@@ -21,6 +21,7 @@ from universal_modifier.infrastructure.game.locator.process_explorer import Psut
 from universal_modifier.bootstrap.agent_container import build_game_agent_session
 from universal_modifier.bootstrap.experience_pack_container import build_experience_pack_service
 from universal_modifier.bootstrap.tool_container import build_modifier_service
+from universal_modifier.infrastructure.config.theme_store import load_theme
 from universal_modifier.ui.desktop.dialogs.model_dialog import ModelSettingsDialog
 from universal_modifier.ui.desktop.main_window import MainWindow
 from universal_modifier.ui.desktop.theme import application_stylesheet
@@ -36,7 +37,8 @@ def create_application() -> QApplication:
         app.setWindowIcon(QIcon(str(icon)))
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
-    app.setStyleSheet(application_stylesheet())
+    # 主题必须在任何界面控件创建之前生效，否则图标会取到错误的颜色。
+    app.setStyleSheet(application_stylesheet(load_theme()))
     return app
 
 

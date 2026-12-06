@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field, replace
 from collections import Counter
 import math
+import re
 from pathlib import Path
 from threading import Lock
 from typing import Mapping
@@ -67,6 +68,7 @@ from universal_modifier.domain.models.modifier import (
     PersistenceStatus,
 )
 from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
+from universal_modifier.domain.models.user_preference import UserPreference
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.experience import ExperienceRepository
 from universal_modifier.domain.ports.failure import FailureMemoryRepository
@@ -91,6 +93,7 @@ from universal_modifier.domain.ports.modifier import (
     ModifierRepository,
     ModifierValidationResult,
 )
+from universal_modifier.domain.ports.user_preference import UserPreferenceStore
 
 MAX_BINDING_ADDRESSES = 1
 MAX_SCAN_RESULTS = 200000
@@ -110,6 +113,67 @@ MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024
 SKIPPED_DIRECTORIES = frozenset(
     {".git", "__pycache__", "node_modules", ".venv", "cache", "temp"}
 )
+# 自动注入系统提示的内容必须有硬上限，否则每轮都会挤占对话预算。
+MEMORY_CONTEXT_EXPERIENCE_LIMIT = 3
+MEMORY_CONTEXT_FAILURE_LIMIT = 3
+MEMORY_CONTEXT_PREFERENCE_LIMIT = 10
+MEMORY_CONTEXT_STEP_LIMIT = 4
+MEMORY_CONTEXT_STEP_CHARS = 80
+MEMORY_CONTEXT_REASON_CHARS = 120
+MEMORY_CONTEXT_SUMMARY_CHARS = 100
+MEMORY_CONTEXT_PREFERENCE_CHARS = 120
+# 这些词在经验记录里几乎必然出现，当检索词只会误命中，直接排除。
+CONTEXT_STOPWORDS = frozenset(
+    {
+        "帮我", "我的", "我想", "我要", "我们", "你们", "这个", "那个",
+        "现在", "当前", "怎么", "如何", "什么", "能不能", "可以", "麻烦",
+        "请问", "一下", "一点", "修改", "改成", "改到", "数值", "数字",
+        "游戏", "里面", "还是", "然后", "就是", "不是", "已经", "没有",
+        "一个", "自己", "时候", "知道", "需要", "希望", "想要",
+    }
+)
+CONTEXT_KEYWORD_MIN = 2
+CONTEXT_KEYWORD_MAX = 4
+# 经验步骤常自带「1. 」前缀，再补一层编号会变成「1. 1. 」。
+STEP_NUMBER_PATTERN = re.compile(r"^\d+[.、．)）]\s*")
+
+
+def _extract_context_keywords(text: str) -> list[str]:
+    """从玩家输入里切出可用于检索的短词，返回去重后的候选列表。"""
+    candidates: list[str] = []
+    for chunk in re.split(r"[^\w]+", text.casefold()):
+        if not chunk or chunk.isdigit():
+            continue
+        if chunk.isascii():
+            if len(chunk) >= CONTEXT_KEYWORD_MIN:
+                candidates.append(chunk)
+            continue
+        for size in range(CONTEXT_KEYWORD_MAX, CONTEXT_KEYWORD_MIN - 1, -1):
+            for start in range(len(chunk) - size + 1):
+                piece = chunk[start : start + size]
+                if piece not in CONTEXT_STOPWORDS and not piece.isdigit():
+                    candidates.append(piece)
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
+def _matches_context_keywords(record: ExperienceRecord, keywords: list[str]) -> bool:
+    """判断一条经验是否命中任意检索词，返回布尔值。"""
+    haystack = "\n".join(
+        [
+            record.task,
+            record.why_success,
+            record.game_name,
+            " ".join(record.tags),
+            " ".join(record.steps),
+        ]
+    ).casefold()
+    return any(keyword in haystack for keyword in keywords)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +229,7 @@ class GameToolService:
         failures: FailureMemoryRepository | None = None,
         data_directory: Path | None = None,
         analysis: AnalysisService | None = None,
+        preferences: UserPreferenceStore | None = None,
     ) -> None:
         """注入游戏、运行时、内存、经验库和可选后端，初始化后返回空。"""
         self.workspace = workspace
@@ -182,9 +247,13 @@ class GameToolService:
         self._failures = failures
         self._data_directory = data_directory
         self._analysis = analysis
+        self._preferences = preferences
         self._inspected = False
         self._planned = False
         self._route_failures: dict[str, int] = {}
+        self._alternate_baselines: dict[
+            str, tuple[MemoryValueType, tuple[int, ...]]
+        ] = {}
         self._support_report: GameSupportReport | None = None
         self._profile: GameProfile | None = None
         self._route_plan: RoutePlan | None = None
@@ -339,7 +408,8 @@ class GameToolService:
         self._require_reconnaissance()
         self._require_route(ROUTE_MEMORY)
         status = self.require_running_process()
-        if value_type == "auto":
+        auto_selected = value_type == "auto"
+        if auto_selected:
             memory_type = preferred_memory_type(status.engine)
         else:
             try:
@@ -363,9 +433,44 @@ class GameToolService:
             candidates=tuple(candidates),
             process_created_at=status.process_created_at,
         )
+        if auto_selected:
+            # auto 选的类型未必对（例如 Godot 默认 int64，实际常是 int32）。
+            # 趁值还没变，先把另一种类型的候选记下来，筛选取空时可以直接换。
+            self._remember_alternate_baseline(
+                status, memory_type, target_value, session
+            )
         self._scan_sessions.save(session)
         self.note_route_outcome(ROUTE_MEMORY, bool(candidates))
         return session
+
+    def _remember_alternate_baseline(
+        self,
+        status: GameRuntimeStatus,
+        memory_type: MemoryValueType,
+        target_value: int | float,
+        session: ScanSession,
+    ) -> None:
+        """在 int32 与 int64 之间记录另一种类型的候选基线。"""
+        if memory_type is MemoryValueType.INT64:
+            alternate = MemoryValueType.INT32
+        elif memory_type is MemoryValueType.INT32:
+            alternate = MemoryValueType.INT64
+        else:
+            return
+        try:
+            found = self._memory.scan(
+                status.process_id or 0,
+                alternate,
+                int(target_value),
+                max_results=MAX_SCAN_RESULTS,
+            )
+        except (ValueError, RuntimeError, OSError, OverflowError):
+            return
+        if found:
+            self._alternate_baselines[session.id] = (
+                alternate,
+                tuple(item.address for item in found),
+            )
 
     def refine_scan(self, session_id: str, raw_value: str) -> ScanSession:
         """用新数值缩小候选范围，返回更新后的扫描会话。"""
@@ -386,10 +491,55 @@ class GameToolService:
             target_value,
             [candidate.address for candidate in session.candidates],
         )
+        if not candidates:
+            # 归零通常意味着类型选错了（例如 Godot 默认取 int64，实际是 int32）。
+            # 扫描时已经顺手存了另一种类型的基线，这里直接拿它重新筛选。
+            switched = self._refine_from_baseline(session, target_value)
+            if switched is not None:
+                self._scan_sessions.save(switched)
+                self.note_route_outcome(ROUTE_MEMORY, True)
+                return switched
         updated = replace(session, target_value=target_value, candidates=tuple(candidates))
         self._scan_sessions.save(updated)
         self.note_route_outcome(ROUTE_MEMORY, bool(candidates))
         return updated
+
+    def _refine_from_baseline(
+        self,
+        session: ScanSession,
+        target_value: int | float,
+    ) -> ScanSession | None:
+        """用扫描时存下的另一种类型基线重新筛选，返回收敛的会话。
+
+        之所以要基线而不是重扫：数值已经变了，再用旧值扫描是扫不到的，
+        必须在值还没变的时候就记下另一套候选。
+        """
+        baseline = self._alternate_baselines.get(session.id)
+        if baseline is None:
+            return None
+        memory_type, addresses = baseline
+        if not addresses:
+            return None
+        wanted = (
+            int(target_value) if "int" in memory_type.value else float(target_value)
+        )
+        try:
+            survivors = self._memory.refine(
+                session.process_id,
+                memory_type,
+                wanted,
+                list(addresses),
+            )
+        except (ValueError, RuntimeError, OSError, OverflowError):
+            return None
+        if not survivors:
+            return None
+        return replace(
+            session,
+            value_type=memory_type,
+            target_value=wanted,
+            candidates=tuple(survivors),
+        )
 
     def read_scan(self, session_id: str) -> list[ScanCandidate]:
         """读取扫描候选地址的当前值，并返回地址列表。"""
@@ -1437,6 +1587,106 @@ class GameToolService:
             limit=limit,
         )
         return [item for item in records if "写入用户数值后逐个读回验证" not in item.steps]
+
+    def remember_preference(self, text: str) -> UserPreference:
+        """保存一条用户长期偏好，返回保存后的记录。"""
+        if self._preferences is None:
+            raise ToolError(
+                ToolStatus.UNSUPPORTED,
+                "当前没有可用的用户偏好存储",
+                "请按玩家这次的要求直接处理，不要声称已经记住",
+            )
+        try:
+            return self._preferences.add(text)
+        except OSError as error:
+            raise ToolError(
+                ToolStatus.WRITE_FAILED,
+                f"偏好写入失败：{error}",
+                "告诉玩家这次没有记住，但不影响当前操作",
+            ) from error
+
+    def list_preferences(self) -> list[UserPreference]:
+        """读取全部用户偏好，返回按创建时间正序的列表。"""
+        if self._preferences is None:
+            return []
+        return self._preferences.load()
+
+    def build_memory_context(self, user_input: str) -> str:
+        """按本轮目标带出偏好、相关经验和失败记录，返回要拼进系统提示的文本。"""
+        sections = [
+            section
+            for section in (
+                self._context_preferences(),
+                self._context_lessons(user_input),
+                self._context_failures(),
+            )
+            if section
+        ]
+        if not sections:
+            return ""
+        return (
+            "## 本轮自动带出的历史记录\n"
+            "以下是程序按玩家这句话检索到的既有记录，只作参考。"
+            "它们不代表本轮已经完成任何步骤，涉及数值、地址和文件都必须重新验证。\n\n"
+            + "\n\n".join(sections)
+        )
+
+    def _context_preferences(self) -> str:
+        """把用户长期偏好整理成系统提示段落，没有偏好时返回空字符串。"""
+        try:
+            records = self.list_preferences()
+        except (ValueError, RuntimeError, OSError):
+            return ""
+        if not records:
+            return ""
+        lines = ["### 玩家的长期偏好（每次对话都适用）"]
+        for item in records[-MEMORY_CONTEXT_PREFERENCE_LIMIT:]:
+            lines.append(f"- {item.normalized_text()[:MEMORY_CONTEXT_PREFERENCE_CHARS]}")
+        return "\n".join(lines)
+
+    def _context_lessons(self, user_input: str) -> str:
+        """按本轮输入匹配成功经验，返回精简段落；没有命中时退回最近的记录。"""
+        try:
+            candidates = self.recall_lessons("", True, 50)
+        except (ValueError, RuntimeError, OSError):
+            return ""
+        if not candidates:
+            return ""
+        keywords = _extract_context_keywords(user_input)
+        matched = [
+            item for item in candidates if _matches_context_keywords(item, keywords)
+        ]
+        records = (matched or candidates)[:MEMORY_CONTEXT_EXPERIENCE_LIMIT]
+        lines = ["### 相关成功经验"]
+        for record in records:
+            scope = "通用" if record.scope is MethodScope.GENERAL else record.game_name
+            lines.append(f"- [{scope}] {record.task}")
+            lines.append(
+                f"  为什么有效：{record.why_success[:MEMORY_CONTEXT_REASON_CHARS]}"
+            )
+            for index, step in enumerate(
+                record.steps[:MEMORY_CONTEXT_STEP_LIMIT], start=1
+            ):
+                text = step[:MEMORY_CONTEXT_STEP_CHARS]
+                prefix = "" if STEP_NUMBER_PATTERN.match(text) else f"{index}. "
+                lines.append(f"  {prefix}{text}")
+        return "\n".join(lines)
+
+    def _context_failures(self) -> str:
+        """读取同款或同引擎的失败记录，返回精简段落。"""
+        try:
+            records = self.recall_failures(MEMORY_CONTEXT_FAILURE_LIMIT)
+        except (ValueError, RuntimeError, OSError):
+            return ""
+        if not records:
+            return ""
+        lines = ["### 已经失败过的做法（不要重复）"]
+        for record in records:
+            lines.append(
+                f"- {record.game_name}（{record.engine or '未知引擎'}）："
+                f"{record.cause_label}。{record.summary[:MEMORY_CONTEXT_SUMMARY_CHARS]}"
+            )
+        return "\n".join(lines)
 
     def remember_failure(
         self,

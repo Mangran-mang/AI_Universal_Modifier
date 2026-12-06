@@ -10,6 +10,9 @@ from universal_modifier.domain.models.experience import ExperienceRecord, Method
 from universal_modifier.infrastructure.persistence.experiences.verified_lessons import verified_lessons
 
 _FILE_LOCK = threading.Lock()
+# 经验库只追加不轮转，而每轮对话都会全量读取一次，
+# 超过这个体积后只读末尾，保证注入耗时不随历史增长而变慢。
+MAX_LOAD_BYTES = 4 * 1024 * 1024
 
 
 class JsonlExperienceRepository:
@@ -93,7 +96,7 @@ class JsonlExperienceRepository:
         if not self._jsonl_path.exists():
             return []
         records: list[ExperienceRecord] = []
-        for line in self._jsonl_path.read_text(encoding="utf-8").splitlines():
+        for line in self._read_text().splitlines():
             if not line.strip():
                 continue
             try:
@@ -101,6 +104,26 @@ class JsonlExperienceRepository:
             except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                 continue
         return records
+
+    def _read_text(self) -> str:
+        """读取经验文件，超过上限时只读末尾，返回文本内容。"""
+        try:
+            size = self._jsonl_path.stat().st_size
+        except OSError:
+            return ""
+        if size <= MAX_LOAD_BYTES:
+            try:
+                return self._jsonl_path.read_text(encoding="utf-8")
+            except OSError:
+                return ""
+        try:
+            with self._jsonl_path.open("rb") as file:
+                file.seek(size - MAX_LOAD_BYTES)
+                # 起点可能落在半行中间，先丢掉这一行再解析。
+                file.readline()
+                return file.read().decode("utf-8", errors="ignore")
+        except OSError:
+            return ""
 
     def _record_to_dict(self, record: ExperienceRecord) -> dict[str, object]:
         """把经验模型转换为可写入 JSONL 的字典，返回字段字典。"""
@@ -156,6 +179,7 @@ class JsonlExperienceRepository:
             "# 游戏修改成功经验",
             "",
             "> 本文件由程序自动生成，请勿手动编辑；可靠数据源为同目录的 `经验库.jsonl`。",
+            "> 经验库超过 4 MB 后，这里只展示最近的部分记录。",
             "",
             "## 通用方法",
             "",

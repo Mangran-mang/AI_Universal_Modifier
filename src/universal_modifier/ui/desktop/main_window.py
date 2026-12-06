@@ -6,6 +6,7 @@ from dataclasses import replace
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -29,6 +30,7 @@ from universal_modifier.application.services.game_selection_service import GameS
 from universal_modifier.application.services.game_tool_service import GameToolService
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
 from universal_modifier.infrastructure.config.api_key_store import ApiKeyStore
+from universal_modifier.infrastructure.config.theme_store import save_theme
 from universal_modifier.infrastructure.config.model_settings import (
     MODEL_PRESETS,
     ModelSettings,
@@ -63,6 +65,7 @@ from universal_modifier.ui.desktop.panels.chat_panel import ChatPanel
 from universal_modifier.ui.desktop.panels.modifier_panel import ModifierPanel
 from universal_modifier.ui.desktop.panels.workspace_panel import WorkspacePanel
 from universal_modifier.ui.desktop.symbols import symbol
+from universal_modifier.ui.desktop.theme import application_stylesheet, is_dark
 from universal_modifier.ui.desktop.workers import (
     AgentChatWorker,
     CampaignGoldWorker,
@@ -197,18 +200,22 @@ class MainWindow(QMainWindow):
         """创建顶部品牌和模型设置区域，并返回顶部栏组件。"""
         header = QFrame()
         header.setObjectName("Header")
-        header.setFixedHeight(60)
+        header.setFixedHeight(58)
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(20, 8, 20, 8)
+        layout.setContentsMargins(18, 8, 18, 8)
         layout.setSpacing(10)
 
         mark = QLabel()
-        mark.setPixmap(symbol("app", 32))
+        mark.setPixmap(symbol("app", 30))
         layout.addWidget(mark)
+        brand_box = QVBoxLayout()
+        brand_box.setSpacing(0)
         brand = QLabel("AI 万能修改器")
         brand.setObjectName("Brand")
-        layout.addWidget(brand)
+        brand_box.addWidget(brand)
+        layout.addLayout(brand_box)
         layout.addStretch(1)
+
         self.panel_tabs = QTabBar()
         self.panel_tabs.setObjectName("PanelTabs")
         self.panel_tabs.setAccessibleName("工作区视图")
@@ -219,24 +226,54 @@ class MainWindow(QMainWindow):
         self.panel_tabs.currentChanged.connect(self._arrange_panels)
         layout.addWidget(self.panel_tabs, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        self.model_chip = QLabel(self._settings.display_name)
+        self.model_chip.setObjectName("ModelChip")
+        layout.addWidget(self.model_chip, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.pack_button = QPushButton("经验库")
         self.pack_button.setIcon(QIcon(symbol("library", 16)))
         self.pack_button.setObjectName("SettingsButton")
         self.pack_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pack_button.setEnabled(False)
         self.pack_button.clicked.connect(self.open_experience_packs)
-        self.model_chip = QLabel(self._settings.display_name)
-        self.model_chip.setObjectName("ModelChip")
         self.settings_button = QPushButton("模型设置")
         self.settings_button.setIcon(QIcon(symbol("sliders", 16)))
         self.settings_button.setObjectName("SettingsButton")
         self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.settings_button.clicked.connect(self.open_model_settings)
-        layout.addWidget(self.model_chip, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addSpacing(6)
+        self.theme_button = QPushButton()
+        self.theme_button.setObjectName("IconButton")
+        self.theme_button.setIcon(QIcon(symbol("moon" if not is_dark() else "sun", 17)))
+        self.theme_button.setAccessibleName("切换深浅色主题")
+        self.theme_button.setToolTip("切换深色 / 浅色主题")
+        self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_button.clicked.connect(self.toggle_theme)
         layout.addWidget(self.pack_button)
         layout.addWidget(self.settings_button)
+        layout.addWidget(self.theme_button)
         return header
+
+    def toggle_theme(self) -> None:
+        """在深色与浅色主题之间切换并重建图标，切换完成后返回空。"""
+        theme = "dark" if not is_dark() else "light"
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(application_stylesheet(theme))
+        self.theme_button.setIcon(QIcon(symbol("sun" if theme == "dark" else "moon", 17)))
+        self._refresh_icons()
+        save_theme(theme)
+        self.status_label.setText("已切换到深色主题" if theme == "dark" else "已切换到浅色主题")
+
+    def _refresh_icons(self) -> None:
+        """按当前主题重建所有内嵌图标，避免图标停留在旧主题的颜色上。"""
+        self.pack_button.setIcon(QIcon(symbol("library", 16)))
+        self.settings_button.setIcon(QIcon(symbol("sliders", 16)))
+        for _, page in self._sessions.values():
+            page.chat_panel.refresh_icons()
+            page.modifier_panel.refresh_icons()
+        self.workspace_panel.add_button.setIcon(symbol("plus", 14))
+        self.workspace_panel.rename_button.setIcon(symbol("pencil", 14))
+        self.workspace_panel.refresh_icons()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -258,36 +295,68 @@ class MainWindow(QMainWindow):
         page = QFrame()
         page.setObjectName("Panel")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(32, 32, 32, 32)
+        layout.setContentsMargins(40, 32, 40, 32)
         layout.addStretch(1)
         mark = QLabel()
-        mark.setPixmap(symbol("app", 68))
-        layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignCenter)
-        layout.addSpacing(16)
+        mark.setPixmap(symbol("app", 72))
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(mark)
+        layout.addSpacing(20)
         title = QLabel("添加你的第一个游戏")
         title.setObjectName("WelcomeTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        description = QLabel("游戏已启动时可直接选择进程，也可以从安装目录创建会话。")
+        description = QLabel(
+            "游戏已经启动时可以直接选进程，也可以从安装目录创建会话。\n"
+            "添加后，在对话里说出想改的数值即可。"
+        )
         description.setObjectName("Muted")
         description.setAlignment(Qt.AlignmentFlag.AlignCenter)
         description.setWordWrap(True)
         layout.addWidget(title)
-        layout.addSpacing(8)
+        layout.addSpacing(10)
         layout.addWidget(description)
-        layout.addSpacing(16)
+        layout.addSpacing(24)
         actions = QHBoxLayout()
+        actions.setSpacing(10)
         actions.addStretch()
-        for label, style, handler in (
-            ("选择运行中的游戏", "PrimaryButton", self.choose_process),
-            ("打开游戏文件夹", "SecondaryButton", self.choose_folder),
+        for label, style, icon_name, handler in (
+            ("选择运行中的游戏", "PrimaryButton", "process", self.choose_process),
+            ("打开游戏文件夹", "SecondaryButton", "folder", self.choose_folder),
         ):
             button = QPushButton(label)
             button.setObjectName(style)
+            button.setIcon(
+                QIcon(symbol(icon_name, 16, "#ffffff" if style == "PrimaryButton" else None))
+            )
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(handler)
             actions.addWidget(button)
         actions.addStretch()
         layout.addLayout(actions)
+
+        steps = QHBoxLayout()
+        steps.setSpacing(10)
+        steps.addStretch()
+        for number, text in (
+            ("1", "添加游戏"),
+            ("2", "说出想改的数值"),
+            ("3", "右侧填入目标值并应用"),
+        ):
+            chip = QFrame()
+            chip.setObjectName("NoteCard")
+            chip_layout = QHBoxLayout(chip)
+            chip_layout.setContentsMargins(12, 7, 14, 7)
+            chip_layout.setSpacing(8)
+            badge = QLabel(number)
+            badge.setObjectName("StepNumber")
+            chip_layout.addWidget(badge)
+            label = QLabel(text)
+            label.setObjectName("Muted")
+            chip_layout.addWidget(label)
+            steps.addWidget(chip)
+        steps.addStretch()
+        layout.addSpacing(18)
+        layout.addLayout(steps)
         layout.addStretch(1)
         return page
 

@@ -104,6 +104,29 @@ class GameAgentBuilderTest(unittest.TestCase):
         )
         self.assertEqual(create_agent_function.call_args.kwargs["tools"], [])
 
+    def test_extra_context_is_appended_to_system_prompt(self) -> None:
+        """检查自动带出的历史记录被拼进系统提示，空内容时不追加。"""
+        settings = ModelSettings(
+            preset_id="custom",
+            display_name="my-model",
+            model_name="my-model",
+            base_url="https://example.com/v1",
+        )
+        with (
+            patch("universal_modifier.infrastructure.agent.runtime.game_agent.ChatOpenAI"),
+            patch(
+                "universal_modifier.infrastructure.agent.runtime.game_agent.create_agent",
+                return_value=object(),
+            ) as create_agent_function,
+        ):
+            default_agent_builder(settings, "sk-test", [], "## 本轮自动带出的历史记录")
+            with_context = create_agent_function.call_args.kwargs["system_prompt"]
+            default_agent_builder(settings, "sk-test", [], "")
+            without_context = create_agent_function.call_args.kwargs["system_prompt"]
+        self.assertIn("制作助手", with_context)
+        self.assertTrue(with_context.endswith("## 本轮自动带出的历史记录"))
+        self.assertNotIn("本轮自动带出的历史记录", without_context)
+
 
 class FakeStreamingAgent:
     """模拟 LangGraph 消息和状态双流。"""
@@ -127,7 +150,7 @@ class GameAgentSessionTest(unittest.IsolatedAsyncioTestCase):
         service = FakeGameService()
         toolkit = SimpleNamespace(tools=[], service=service)
 
-        def streaming_builder(settings, key, tools):
+        def streaming_builder(settings, key, tools, extra_context):
             """返回模拟流式 Agent。"""
             return FakeStreamingAgent()
 
@@ -143,13 +166,64 @@ class GameAgentSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已找到方法", result.reply)
         self.assertIsNone(result.modifier)
 
+    async def test_injects_memory_context_into_agent_builder(self) -> None:
+        """检查相关经验自动交给 Agent，不依赖模型主动检索。"""
+        contexts: list[str] = []
+
+        class MemoryService(FakeGameService):
+            """返回固定历史记录的模拟服务。"""
+
+            def build_memory_context(self, user_input: str) -> str:
+                """按输入返回测试用历史记录。"""
+                return f"历史记录：{user_input}"
+
+        service = MemoryService()
+        toolkit = SimpleNamespace(tools=[], service=service)
+        agent = FakeAgent(service)
+
+        def builder(settings, api_key, tools, extra_context):
+            """记录自动注入的上下文并返回模拟 Agent。"""
+            contexts.append(extra_context)
+            return agent
+
+        session = GameAgentSession(toolkit, agent_builder=builder)
+        await session.send(
+            "帮我改金币", ModelSettings.from_preset(MODEL_PRESETS[0]), "sk-test"
+        )
+        self.assertEqual(contexts, ["历史记录：帮我改金币"])
+
+    async def test_memory_failure_does_not_block_the_turn(self) -> None:
+        """检查记忆读取异常时对话仍然继续。"""
+
+        class BrokenService(FakeGameService):
+            """读取记忆时抛出异常的模拟服务。"""
+
+            def build_memory_context(self, user_input: str) -> str:
+                """模拟记忆存储损坏。"""
+                raise RuntimeError("记忆文件损坏")
+
+        service = BrokenService()
+        toolkit = SimpleNamespace(tools=[], service=service)
+        agent = FakeAgent(service)
+
+        def builder(settings, api_key, tools, extra_context):
+            """确认注入内容为空后返回模拟 Agent。"""
+            self.assertEqual(extra_context, "")
+            return agent
+
+        session = GameAgentSession(toolkit, agent_builder=builder)
+        result = await session.send(
+            "改金币", ModelSettings.from_preset(MODEL_PRESETS[0]), "sk-test"
+        )
+        self.assertIn("右侧", result.reply)
+
     async def test_sends_history_and_detects_new_modifier(self) -> None:
         """检查第二轮包含历史且不重复返回旧修改器，并返回空。"""
         service = FakeGameService()
         toolkit = SimpleNamespace(tools=[], service=service)
         fake_agent = FakeAgent(service)
 
-        def builder(settings, api_key, tools):
+        def builder(settings, api_key, tools, extra_context):
             """返回固定模拟 Agent，记录模型参数。"""
             self.assertEqual(api_key, "sk-test")
             self.assertTrue(settings.model_name)

@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
 
 from universal_modifier.domain.models.session_archive import MAX_ARCHIVE_MESSAGES
 from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.ui.desktop.symbols import symbol
+from universal_modifier.ui.desktop.theme import active_palette
 
 # 流式文本合并渲染间隔：模型每秒可能推送上百个片段，
 # 逐个 setText 会让 QLabel 在 QScrollArea 里反复重排，严重时出现原生崩溃。
@@ -33,6 +35,48 @@ THINKING_TEXT = "思考中…"
 # 避免玩家看到半句话和中间过程的碎片。
 RENDER_STREAM_LIVE = False
 HISTORY_PAGE_SIZE = 24
+
+# AI 气泡的最大宽度：约 46 个汉字一行，长文本不至于频繁换行，
+# 又不会在超宽屏上拉成一整行难以阅读的长条。
+ASSISTANT_BUBBLE_MAX_WIDTH = 640
+# 用户气泡按内容收缩，最长不超过这个宽度。
+USER_BUBBLE_MAX_WIDTH = 520
+
+# 测量正文高度时预留的余量：QTextEdit 内部会占用少量像素，
+# 测量宽度必须比真实排版宽度略窄，否则会少算一行、最后一行被裁掉。
+MEASURE_WIDTH_RESERVE = 8
+MEASURE_HEIGHT_RESERVE = 4
+
+# AI 回复里常见的轻量 Markdown 标记。整段交给 Qt 的 Markdown 渲染器处理，
+# 渲染不了的内容会原样保留，不会丢失信息。
+MARKDOWN_EXTENSIONS = "**bold** _italic_ `code` - list"
+
+
+def _escape_markdown(text: str) -> str:
+    """转义会被误当成 Markdown 的字符，返回安全的文本。"""
+    return text.replace("\\", "\\\\").replace("`", "\\`").replace("*", "\\*").replace("_", "\\_")
+
+
+def _preserve_line_breaks(text: str) -> str:
+    """把 AI 回复里的单换行转成 Markdown 硬换行，返回处理后的文本。
+
+    Markdown 规范会把段落内的单个换行合并成空格，而 AI 回复大量使用单换行分段，
+    不处理的话多段文字会被挤成一整段。行尾补两个空格即可强制换行。
+    """
+    lines = text.split("\n")
+    result = []
+    for index, line in enumerate(lines):
+        stripped = line.rstrip()
+        # 空行本身就是段落分隔；最后一行不需要补空格。
+        if not stripped or index == len(lines) - 1:
+            result.append(line)
+            continue
+        # 已经是列表项、标题或引用行时交给 Markdown 自己处理。
+        if stripped.startswith(("- ", "* ", "+ ", "#", ">", "|")):
+            result.append(line)
+            continue
+        result.append(stripped + "  ")
+    return "\n".join(result)
 
 
 class MessageInput(QPlainTextEdit):
@@ -51,10 +95,12 @@ class MessageInput(QPlainTextEdit):
 
 
 class MessageText(QTextEdit):
-    """按气泡宽度换行并保留可复制的原文。"""
+    """按气泡宽度换行并保留可复制的原文，支持渲染轻量 Markdown。"""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, markdown: bool = False) -> None:
+        """按是否渲染 Markdown 初始化正文控件，初始化后返回空。"""
         super().__init__()
+        self._markdown = markdown
         self.setObjectName("BubbleText")
         self.setReadOnly(True)
         self.setTabChangesFocus(True)
@@ -70,26 +116,129 @@ class MessageText(QTextEdit):
         policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
-        self.setPlainText(text)
+        self.set_content(text)
 
-    def setPlainText(self, text: str) -> None:
-        super().setPlainText(text)
-        self._measure.setPlainText(text)
+    def set_content(self, text: str) -> None:
+        """写入正文并同步测量文档，写入后返回空。"""
+        if self._markdown:
+            prepared = _preserve_line_breaks(text)
+            self.setMarkdown(prepared)
+            self._measure.setMarkdown(prepared)
+        else:
+            self.setPlainText(text)
+            self._measure.setPlainText(text)
         self.updateGeometry()
 
+    def plain_text(self) -> str:
+        """读取正文纯文本内容，返回不含格式的字符串。"""
+        return self.toPlainText()
+
     def heightForWidth(self, width: int) -> int:
+        """按给定宽度返回正文所需高度，返回像素高度。
+
+        QTextEdit 自身会占用少量像素（边框、滚动条槽位），
+        测量宽度必须比外部宽度略窄，否则会少算一行、最后一行被裁掉。
+        """
         self._measure.setDefaultFont(self.font())
-        self._measure.setTextWidth(max(1, width))
-        return ceil(self._measure.size().height()) + 1
+        self._measure.setTextWidth(max(1, width - MEASURE_WIDTH_RESERVE))
+        return ceil(self._measure.size().height()) + MEASURE_HEIGHT_RESERVE
 
     def sizeHint(self) -> QSize:
-        return QSize(0, self.fontMetrics().height())
+        """返回尺寸提示：宽度不参与决策，高度按当前宽度下的真实内容计算。"""
+        return QSize(0, self.heightForWidth(max(1, self.width())))
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(0, 0)
+        """返回最小尺寸提示：高度必须覆盖全部正文，否则视口会被压扁导致裁字。"""
+        return QSize(0, self.heightForWidth(max(1, self.width())))
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         event.ignore()
+
+
+class BubbleFrame(QFrame):
+    """按内容宽度收缩的气泡容器。
+
+    气泡里的正文控件宽度提示固定为 0（换行完全交给布局），
+    所以容器必须自己给出宽度，并在宽度变化时重新计算高度，
+    否则气泡会被压成细条，或者文字被上下裁掉。
+    """
+
+    def __init__(self, content_width: int, parent: QWidget | None = None) -> None:
+        """记录期望的内容宽度，初始化后返回空。"""
+        super().__init__(parent)
+        self._content_width = content_width
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def hasHeightForWidth(self) -> bool:
+        """声明高度随宽度变化，返回真。"""
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        """按给定宽度计算气泡高度，返回像素高度。"""
+        layout = self.layout()
+        if layout is None:
+            return super().heightForWidth(width)
+        margins = layout.contentsMargins()
+        inner = max(1, width - margins.left() - margins.right())
+        height = margins.top() + margins.bottom()
+        widgets = [
+            layout.itemAt(index).widget() for index in range(layout.count())
+        ]
+        visible = [item for item in widgets if item is not None]
+        for widget in visible:
+            if widget.hasHeightForWidth():
+                height += widget.heightForWidth(inner)
+            else:
+                height += widget.sizeHint().height()
+        # 间距只存在于相邻控件之间，最后一个控件后面不能再加。
+        if len(visible) > 1:
+            height += layout.spacing() * (len(visible) - 1)
+        return height
+
+    def sizeHint(self) -> QSize:
+        """返回带内容宽度的尺寸提示，宽度由内容长度决定。"""
+        return QSize(self._content_width, self.heightForWidth(self._content_width))
+
+    def minimumSizeHint(self) -> QSize:
+        """返回最小尺寸提示，宽度跟随内容宽度。"""
+        return QSize(self._content_width, self.heightForWidth(self._content_width))
+
+
+class MessageRow(QWidget):
+    """承载单个气泡的行容器，按可用宽度把高度算准。
+
+    外层滚动区域的布局只会向行询问「给定宽度下你有多高」，
+    行必须把这个宽度继续传给气泡，否则气泡会按旧宽度排版，
+    出现文字被上下裁切的情况。
+    """
+
+    def __init__(self, bubble: QWidget, parent: QWidget | None = None) -> None:
+        """把气泡放进水平布局，初始化后返回空。"""
+        super().__init__(parent)
+        self._bubble = bubble
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def hasHeightForWidth(self) -> bool:
+        """声明高度随宽度变化，返回真。"""
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        """按给定行宽计算所需高度，返回像素高度。"""
+        bubble_width = min(self._bubble.sizeHint().width(), max(1, width))
+        return max(1, self._bubble.heightForWidth(bubble_width))
+
+    def sizeHint(self) -> QSize:
+        """返回行的尺寸提示，高度取气泡在自身宽度下的高度。"""
+        width = self._bubble.sizeHint().width()
+        return QSize(width, self._bubble.heightForWidth(width))
+
+    def minimumSizeHint(self) -> QSize:
+        """返回行的最小尺寸提示，与尺寸提示保持一致。"""
+        return self.sizeHint()
 
 
 class ChatPanel(QFrame):
@@ -116,8 +265,8 @@ class ChatPanel(QFrame):
         self._pending_stream_text = ""
         self._awaiting_first_token = False
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(26, 22, 26, 20)
+        layout.setSpacing(12)
 
         title = QLabel("AI 制作助手")
         title.setObjectName("PanelEyebrow")
@@ -129,10 +278,12 @@ class ChatPanel(QFrame):
         self.game_tip.setObjectName("GameTip")
         self.game_tip.setWordWrap(True)
         self.game_tip.hide()
-        more = QPushButton("•••")
-        more.setObjectName("MoreButton")
+        more = QPushButton()
+        more.setObjectName("IconButton")
+        more.setIcon(symbol("more", 18))
         more.setAccessibleName("会话操作")
         more.setToolTip("会话操作")
+        more.setCursor(Qt.CursorShape.PointingHandCursor)
         menu = QMenu(more)
         self.save_compare_action = menu.addAction("记录普通对局存档")
         self.save_compare_action.setVisible(False)
@@ -142,21 +293,23 @@ class ChatPanel(QFrame):
         more.setMenu(menu)
         self.new_run_button = QPushButton("我开了新一局")
         self.new_run_button.setObjectName("SmallButton")
+        self.new_run_button.setIcon(symbol("refresh", 14))
         self.new_run_button.setToolTip("重开对局后点击，清空上一局记录的数据和修改器")
         self.new_run_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.new_run_button.clicked.connect(self.new_run_requested.emit)
         self.new_run_button.hide()
         header = QHBoxLayout()
+        header.setSpacing(8)
         identity = QVBoxLayout()
-        identity.setSpacing(2)
+        identity.setSpacing(3)
         identity.addWidget(title)
         identity.addWidget(self.hint)
         header.addLayout(identity, 1)
-        header.addWidget(self.new_run_button)
-        header.addWidget(more)
+        header.addWidget(self.new_run_button, 0, Qt.AlignmentFlag.AlignTop)
+        header.addWidget(more, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
         self.older_messages_button = QPushButton()
-        self.older_messages_button.setObjectName("SmallButton")
+        self.older_messages_button.setObjectName("OlderButton")
         self.older_messages_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.older_messages_button.clicked.connect(self.show_older_messages)
         self.older_messages_button.hide()
@@ -174,8 +327,8 @@ class ChatPanel(QFrame):
         self.message_container = QWidget()
         self.message_container.setObjectName("ChatMessages")
         self.messages_layout = QVBoxLayout(self.message_container)
-        self.messages_layout.setContentsMargins(0, 12, 6, 12)
-        self.messages_layout.setSpacing(14)
+        self.messages_layout.setContentsMargins(0, 14, 8, 14)
+        self.messages_layout.setSpacing(16)
         self.messages_layout.addStretch(1)
         self.scroll_area.setWidget(self.message_container)
         scrollbar = self.scroll_area.verticalScrollBar()
@@ -192,24 +345,26 @@ class ChatPanel(QFrame):
         input_frame = QFrame()
         input_frame.setObjectName("Composer")
         input_layout = QVBoxLayout(input_frame)
-        input_layout.setContentsMargins(12, 8, 9, 8)
-        input_layout.setSpacing(3)
+        input_layout.setContentsMargins(14, 10, 10, 9)
+        input_layout.setSpacing(4)
         self.input = MessageInput()
         self.input.installEventFilter(self)
         self.input.setObjectName("ComposerInput")
         self.input.setAccessibleName("消息")
-        self.input.setPlaceholderText("描述你想修改的内容…")
-        self.input.setFixedHeight(46)
+        self.input.setPlaceholderText("描述你想修改的内容，例如“金币，现在有 500 个”")
+        self.input.setFixedHeight(48)
         self.send_button = QPushButton("发送")
         self.send_button.setObjectName("SendButton")
-        self.send_button.setFixedWidth(62)
+        self.send_button.setIcon(symbol("send", 14, active_palette().on_accent))
+        self.send_button.setFixedWidth(78)
         self.send_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_button.clicked.connect(self.send_current_message)
         self.input.submitted.connect(self.send_current_message)
         input_layout.addWidget(self.input)
         shortcuts = QLabel("回车发送 · Shift + 回车换行")
-        shortcuts.setObjectName("Description")
+        shortcuts.setObjectName("Hint")
         footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
         footer.addWidget(shortcuts, 1)
         self.latest_button = QPushButton("回到最新消息")
         self.latest_button.setObjectName("SmallButton")
@@ -233,35 +388,46 @@ class ChatPanel(QFrame):
         return super().eventFilter(watched, event)
 
     def _create_message_row(self, text: str, is_user: bool) -> tuple[QWidget, MessageText]:
-        """创建一条对齐后的消息气泡，返回消息行和内容标签。"""
+        """创建一条对齐后的消息气泡，返回消息行和内容控件。"""
         row = QWidget()
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
-        bubble = QFrame()
-        bubble.setObjectName("UserBubble" if is_user else "AssistantBubble")
-        bubble.setMaximumWidth(560)
-        bubble_layout = QVBoxLayout(bubble)
-        bubble_layout.setContentsMargins(14, 10, 14, 12)
-        bubble_layout.setSpacing(5)
-        content = MessageText(text)
+        row_layout.setSpacing(10)
+        content = MessageText(text, markdown=not is_user)
         content.setAccessibleName("你的消息" if is_user else "AI 制作助手的回复")
-        if not is_user:
-            role = QLabel("AI 制作助手")
-            role.setObjectName("BubbleRole")
-            bubble_layout.addWidget(role)
-        bubble_layout.addWidget(content)
-        content.ensurePolished()
         if is_user:
-            # 给短消息留下自然宽度，长消息仍由布局换行。
-            longest = max((content.fontMetrics().horizontalAdvance(line[:100])
-                           for line in text.splitlines()), default=0)
-            bubble.setMaximumWidth(min(560, max(64, longest + 36)))
+            # 用户消息按内容收缩，短消息不会被拉成一整条。
+            longest = max(
+                (content.fontMetrics().horizontalAdvance(line[:100]) for line in text.splitlines()),
+                default=0,
+            )
+            width = min(USER_BUBBLE_MAX_WIDTH, max(72, longest + 38))
+            bubble = BubbleFrame(width)
+            bubble.setObjectName("UserBubble")
+            bubble_layout = QVBoxLayout(bubble)
+            bubble_layout.setContentsMargins(15, 11, 15, 13)
+            bubble_layout.setSpacing(5)
+            bubble_layout.addWidget(content)
             row_layout.addStretch(1)
-            row_layout.addWidget(bubble, 4)
+            row_layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignTop)
         else:
-            row_layout.addWidget(bubble, 4)
+            # AI 消息给足阅读宽度，靠左对齐，右边自然留白。
+            bubble = BubbleFrame(ASSISTANT_BUBBLE_MAX_WIDTH)
+            bubble.setObjectName("AssistantBubble")
+            bubble_layout = QVBoxLayout(bubble)
+            bubble_layout.setContentsMargins(15, 11, 15, 13)
+            bubble_layout.setSpacing(5)
+            bubble_layout.addWidget(content)
+            row_layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignTop)
             row_layout.addStretch(1)
-        return row, content
+        content.ensurePolished()
+        # 用能按宽度算高度的行包一层，保证气泡不被裁切。
+        wrapper = MessageRow(bubble)
+        wrapper_layout = QHBoxLayout(wrapper)
+        wrapper_layout.setContentsMargins(0, 0, 0, 0)
+        wrapper_layout.setSpacing(0)
+        wrapper_layout.addWidget(row)
+        return wrapper, content
 
     def add_message(self, text: str, is_user: bool) -> None:
         """追加一条用户或 AI 消息并记入历史，更新后返回空。"""
@@ -362,7 +528,7 @@ class ChatPanel(QFrame):
             self._stream_text += pending
         if self._stream_body is not None and RENDER_STREAM_LIVE:
             # 关闭实时渲染时继续显示「思考中…」，正文在结束时一次性给出
-            self._stream_body.setPlainText(self._stream_text)
+            self._stream_body.set_content(self._stream_text)
 
     def finish_stream(self, final_text: str = "") -> None:
         """结束当前流式消息并用最终文本校准，完成后返回空。"""
@@ -373,7 +539,7 @@ class ChatPanel(QFrame):
             return
         complete_text = final_text.strip() or self._stream_text
         if self._stream_body is not None:
-            self._stream_body.setPlainText(complete_text)
+            self._stream_body.set_content(complete_text)
         if complete_text:
             self._record_message(complete_text, False)
         else:
@@ -423,6 +589,14 @@ class ChatPanel(QFrame):
         )
         self.game_tip.show()
         self.new_run_button.show()
+
+    def refresh_icons(self) -> None:
+        """按当前主题重建按钮图标，刷新完成后返回空。"""
+        self.new_run_button.setIcon(symbol("refresh", 14))
+        self.send_button.setIcon(symbol("send", 14, active_palette().on_accent))
+        for button in self.findChildren(QPushButton):
+            if button.objectName() == "IconButton":
+                button.setIcon(symbol("more", 18))
 
     def set_workspace(self, workspace: GameWorkspace) -> None:
         """为当前游戏开启独立会话并发送首句引导，完成后返回空。"""
