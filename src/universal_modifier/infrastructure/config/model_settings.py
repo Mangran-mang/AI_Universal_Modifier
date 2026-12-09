@@ -7,6 +7,36 @@ from urllib.parse import urlparse
 
 CUSTOM_MODEL_PRESET_ID = "custom"
 
+# 思考强度：DeepSeek 官方 OpenAI 格式支持 low / high / max，默认 high。
+REASONING_EFFORT_OPTIONS = ("low", "high", "max")
+REASONING_EFFORT_LABELS = {
+    "low": "低（响应快）",
+    "high": "高（默认）",
+    "max": "最高（复杂分析）",
+}
+# 输出上限候选，0 表示不指定，由服务端按模型默认值处理。
+MAX_OUTPUT_TOKEN_OPTIONS = (0, 1024, 2048, 4096, 8192)
+# 每轮带入的历史消息条数候选。
+CONTEXT_MESSAGE_OPTIONS = (8, 16, 24, 32)
+DEFAULT_CONTEXT_MESSAGES = 16
+# 上下文条数硬上限：再多会明显挤占工具结果和输出预算。
+CONTEXT_MESSAGE_HARD_LIMIT = 40
+
+
+def normalize_reasoning_effort(value: object) -> str:
+    """把配置里的思考强度收敛到允许取值，返回合法字符串。"""
+    text = str(value or "").strip().casefold()
+    return text if text in REASONING_EFFORT_OPTIONS else "high"
+
+
+def normalize_bounded_int(value: object, default: int, minimum: int, maximum: int) -> int:
+    """把配置里的整数收敛到区间内，非法时返回默认值。"""
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(parsed, maximum))
+
 
 @dataclass(frozen=True, slots=True)
 class ModelPreset:
@@ -22,12 +52,20 @@ class ModelPreset:
 
 @dataclass(frozen=True, slots=True)
 class ModelSettings:
-    """保存模型标识、接口地址和非敏感模型选择。"""
+    """保存模型标识、接口地址和非敏感模型选择。
+
+    思考开关、思考强度、输出上限和上下文条数属于生成参数，
+    和模型选择一起存进 `设置.json`，都不涉及密钥。
+    """
 
     preset_id: str
     display_name: str
     model_name: str
     base_url: str = ""
+    thinking_enabled: bool = True
+    reasoning_effort: str = "high"
+    max_output_tokens: int = 0
+    context_messages: int = DEFAULT_CONTEXT_MESSAGES
 
     @classmethod
     def from_preset(cls, preset: ModelPreset) -> "ModelSettings":
@@ -116,6 +154,7 @@ class ModelSettingsStore:
             preset_id = LEGACY_MODEL_ALIASES.get(saved_preset_id, saved_preset_id)
             preset = find_preset(preset_id)
             saved_url = str(data.get("base_url", "")).strip()
+            generation = self._generation_options(data)
 
             if preset is not None and not preset.is_custom:
                 return ModelSettings(
@@ -123,6 +162,7 @@ class ModelSettingsStore:
                     display_name=preset.display_name,
                     model_name=preset.model_name,
                     base_url=saved_url or preset.base_url,
+                    **generation,
                 )
 
             model_name = str(data["model_name"]).strip()
@@ -134,9 +174,27 @@ class ModelSettingsStore:
                 display_name=model_name,
                 model_name=model_name,
                 base_url=base_url,
+                **generation,
             )
         except (OSError, ValueError, KeyError, TypeError):
             return None
+
+    def _generation_options(self, data: dict) -> dict[str, object]:
+        """读取生成参数，缺字段时回退默认值，返回关键字字典。"""
+        enabled = data.get("thinking_enabled", True)
+        return {
+            "thinking_enabled": enabled if isinstance(enabled, bool) else True,
+            "reasoning_effort": normalize_reasoning_effort(data.get("reasoning_effort")),
+            "max_output_tokens": normalize_bounded_int(
+                data.get("max_output_tokens"), 0, 0, 32768
+            ),
+            "context_messages": normalize_bounded_int(
+                data.get("context_messages"),
+                DEFAULT_CONTEXT_MESSAGES,
+                2,
+                CONTEXT_MESSAGE_HARD_LIMIT,
+            ),
+        }
 
     def save(self, settings: ModelSettings) -> None:
         """保存非敏感模型设置，写入完成后返回空。"""

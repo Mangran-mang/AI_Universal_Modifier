@@ -66,6 +66,58 @@ class ModelSettingsStoreTest(unittest.TestCase):
         self.assertFalse(is_valid_base_url("example.com"))
         self.assertFalse(is_valid_base_url("ftp://example.com"))
 
+    def test_generation_options_round_trip(self) -> None:
+        """检查思考强度、输出上限和上下文条数可保存并恢复。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "设置.json"
+            expected = ModelSettings(
+                preset_id="deepseek-flash",
+                display_name="deepseek-flash",
+                model_name="deepseek-flash",
+                base_url="https://api.deepseek.com",
+                thinking_enabled=False,
+                reasoning_effort="max",
+                max_output_tokens=4096,
+                context_messages=24,
+            )
+            store = ModelSettingsStore(path)
+            store.save(expected)
+            self.assertEqual(store.load(), expected)
+
+    def test_missing_generation_fields_fall_back_to_defaults(self) -> None:
+        """检查老配置文件没有生成参数时使用默认值。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "设置.json"
+            path.write_text(
+                '{"preset_id":"deepseek-flash","display_name":"deepseek-flash",'
+                '"model_name":"deepseek-flash","base_url":"https://api.deepseek.com"}',
+                encoding="utf-8",
+            )
+            settings = ModelSettingsStore(path).load()
+            self.assertIsNotNone(settings)
+            self.assertTrue(settings.thinking_enabled)
+            self.assertEqual(settings.reasoning_effort, "high")
+            self.assertEqual(settings.max_output_tokens, 0)
+            self.assertEqual(settings.context_messages, 16)
+
+    def test_invalid_generation_values_are_normalized(self) -> None:
+        """检查非法思考强度和越界数字被收敛到合法范围。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "设置.json"
+            path.write_text(
+                '{"preset_id":"deepseek-flash","display_name":"deepseek-flash",'
+                '"model_name":"deepseek-flash","base_url":"https://api.deepseek.com",'
+                '"reasoning_effort":"疯狂","max_output_tokens":-5,'
+                '"context_messages":9999,"thinking_enabled":"yes"}',
+                encoding="utf-8",
+            )
+            settings = ModelSettingsStore(path).load()
+            self.assertIsNotNone(settings)
+            self.assertEqual(settings.reasoning_effort, "high")
+            self.assertEqual(settings.max_output_tokens, 0)
+            self.assertEqual(settings.context_messages, 40)
+            self.assertTrue(settings.thinking_enabled)
+
 
 if __name__ == "__main__":
     unittest.main()
