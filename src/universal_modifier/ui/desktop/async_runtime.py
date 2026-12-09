@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from collections.abc import Coroutine
+from concurrent.futures import Future
 from typing import Any
 
 
@@ -39,13 +40,20 @@ class AsyncTaskRunner:
             loop.run_until_complete(loop.shutdown_asyncgens())
             loop.close()
 
-    def run(self, coroutine: Coroutine[Any, Any, Any], timeout: float | None = None) -> Any:
-        """把协程提交到持久循环并等待结果，返回协程执行结果。"""
+    def submit(
+        self,
+        coroutine: Coroutine[Any, Any, Any],
+    ) -> Future[Any]:
+        """把协程提交到持久循环并立即返回句柄，供调用方随时取消。"""
         loop = self._loop
         if loop is None or not self._thread.is_alive():
             coroutine.close()
             raise RuntimeError("异步任务循环未运行")
-        future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+        return asyncio.run_coroutine_threadsafe(coroutine, loop)
+
+    def run(self, coroutine: Coroutine[Any, Any, Any], timeout: float | None = None) -> Any:
+        """把协程提交到持久循环并等待结果，返回协程执行结果。"""
+        future = self.submit(coroutine)
         try:
             return future.result(timeout=timeout)
         except TimeoutError:

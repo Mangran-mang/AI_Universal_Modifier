@@ -1,6 +1,8 @@
 """把异步 AI 和游戏写入操作放到后台线程。"""
 
+import asyncio
 import threading
+from concurrent.futures import CancelledError, Future
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -74,6 +76,7 @@ class AgentChatWorker(QThread):
 
     completed = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(
         self,
@@ -93,11 +96,13 @@ class AgentChatWorker(QThread):
         self._async_runner = async_runner
         self._token_lock = threading.Lock()
         self._token_buffer: list[str] = []
+        self._stop_requested = threading.Event()
+        self._future: Future | None = None
 
     def run(self) -> None:
         """在共享事件循环执行 Agent 调用并发送结果，结束后返回空。"""
         try:
-            result: AgentTurnResult = self._async_runner.run(
+            future = self._async_runner.submit(
                 self._session.send(
                     self._user_input,
                     self._settings,
@@ -105,10 +110,34 @@ class AgentChatWorker(QThread):
                     on_token=self.collect_token,
                 )
             )
+            # 先挂上句柄再检查停止标记，避免「点停止」和「刚提交」之间漏掉取消。
+            self._future = future
+            if self._stop_requested.is_set():
+                future.cancel()
+            result: AgentTurnResult = future.result()
+        except (CancelledError, asyncio.CancelledError):
+            self.cancelled.emit()
+            return
         except Exception as error:
+            if self._stop_requested.is_set():
+                self.cancelled.emit()
+                return
             self.failed.emit(friendly_agent_error(error))
             return
+        if self._stop_requested.is_set():
+            self.cancelled.emit()
+            return
         self.completed.emit(result)
+
+    def cancel(self) -> None:
+        """请求中止本轮对话，完成后返回空。
+
+        取消只保证不再把结果推给界面；已经进入工具线程的调用会自然跑完再结束。
+        """
+        self._stop_requested.set()
+        future = self._future
+        if future is not None:
+            future.cancel()
 
     def collect_token(self, text: str) -> None:
         """在任意线程里缓存一个流式片段，完成后返回空。"""

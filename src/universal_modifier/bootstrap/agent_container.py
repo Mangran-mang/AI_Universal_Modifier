@@ -6,6 +6,9 @@ from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.infrastructure.config.paths import data_directory
 from universal_modifier.infrastructure.agent.runtime.game_agent import GameAgentSession
 from universal_modifier.infrastructure.agent.runtime.tool_activity_logger import ToolActivityLogger
+from universal_modifier.infrastructure.persistence.tasks.task_state_store import (
+    JsonTaskStateRepository,
+)
 from universal_modifier.bootstrap.tool_container import build_game_toolkit
 
 
@@ -22,4 +25,5 @@ def build_game_agent_session(
     data_root = data_directory or agent_data_directory()
     toolkit = build_game_toolkit(workspace, data_root)
     logger = ToolActivityLogger(data_root / "日志" / "工具调用.jsonl")
-    return GameAgentSession(toolkit, callbacks=[logger])
+    states = JsonTaskStateRepository(data_root / "任务状态")
+    return GameAgentSession(toolkit, callbacks=[logger], task_state_store=states)

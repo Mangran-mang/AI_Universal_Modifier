@@ -2,7 +2,9 @@
 
 import threading
 import unittest
+from concurrent.futures import Future
 
+from universal_modifier.infrastructure.agent.runtime.game_agent import AgentTurnResult
 from universal_modifier.ui.desktop.workers import AgentChatWorker
 
 
@@ -15,6 +17,29 @@ def make_worker() -> AgentChatWorker:
         api_key="",
         async_runner=None,
     )
+
+
+class FakeRunner:
+    """把协程换成可手动取消的 Future，用于测试取消路径。"""
+
+    def __init__(self) -> None:
+        """创建空的提交记录，初始化后返回空。"""
+        self.futures: list[Future] = []
+
+    def submit(self, coroutine) -> Future:
+        """关闭协程并返回一个尚未完成的 Future。"""
+        coroutine.close()
+        future: Future = Future()
+        self.futures.append(future)
+        return future
+
+
+class FakeSession:
+    """提供设置停止标记后可中断的 send。"""
+
+    async def send(self, *_args, **_kwargs) -> AgentTurnResult:
+        """返回固定回复，实际不会执行。"""
+        return AgentTurnResult(reply="不应走到这里")
 
 
 class AgentChatWorkerBufferTest(unittest.TestCase):
@@ -69,6 +94,51 @@ class AgentChatWorkerBufferTest(unittest.TestCase):
         """确认工作线程不再暴露 token 信号，避免跨线程 Qt 调用。"""
         worker = make_worker()
         self.assertFalse(hasattr(worker, "token"))
+
+
+class AgentChatWorkerCancelTest(unittest.TestCase):
+    """验证停止请求不会把半截结果当成完成。"""
+
+    def test_cancel_marks_turn_as_cancelled(self) -> None:
+        """检查取消后发出取消信号而不是完成信号。"""
+        runner = FakeRunner()
+        worker = AgentChatWorker(
+            session=FakeSession(),
+            user_input="改金币",
+            settings=None,
+            api_key="",
+            async_runner=runner,
+        )
+        events: list[str] = []
+        worker.cancelled.connect(lambda: events.append("cancelled"))
+        worker.completed.connect(lambda _result: events.append("completed"))
+
+        worker.cancel()
+        worker.run()
+
+        self.assertEqual(events, ["cancelled"])
+        self.assertEqual(len(runner.futures), 1)
+        self.assertTrue(runner.futures[0].cancelled())
+
+    def test_cancel_after_started_is_not_reported_as_failure(self) -> None:
+        """检查已经在跑的请求被取消后不会显示成错误。"""
+        runner = FakeRunner()
+        worker = AgentChatWorker(
+            session=FakeSession(),
+            user_input="改金币",
+            settings=None,
+            api_key="",
+            async_runner=runner,
+        )
+        events: list[str] = []
+        worker.cancelled.connect(lambda: events.append("cancelled"))
+        worker.failed.connect(lambda _message: events.append("failed"))
+
+        worker.cancel()
+        runner.futures.clear()
+        worker.run()
+
+        self.assertEqual(events, ["cancelled"])
 
 
 if __name__ == "__main__":

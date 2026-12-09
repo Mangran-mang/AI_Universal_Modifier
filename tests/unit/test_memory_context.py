@@ -100,11 +100,43 @@ class MemoryContextTest(unittest.TestCase):
         self.assertIn("修改小丑牌局内金钱", context)
         self.assertNotIn("修改小丑牌血量", context)
 
-    def test_falls_back_to_recent_lessons_when_nothing_matches(self) -> None:
-        """检查完全没有关键词命中时退回最近的记录，避免空手开局。"""
+    def test_no_lessons_when_nothing_matches(self) -> None:
+        """检查完全没有关键词命中时不注入任何经验，避免无关方法被照做。"""
         self.experiences.save(self._lesson("修改小丑牌局内金钱", ("金钱", "金币")))
         context = self.service.build_memory_context("你好")
-        self.assertIn("修改小丑牌局内金钱", context)
+        self.assertNotIn("相关成功经验", context)
+        self.assertEqual(context, "")
+
+    def test_step_only_overlap_is_not_treated_as_relevant(self) -> None:
+        """检查只在本轮的通用词出现在步骤里时不算命中。"""
+        record = ExperienceRecord(
+            game_key=str(self.workspace.directory.resolve()).casefold(),
+            game_name="小丑牌",
+            task="修改血量",
+            method_kind=MethodKind.MEMORY_SCAN,
+            scope=MethodScope.GAME,
+            steps=("先用金币扫描，再筛选候选",),
+            why_success="金币和血量都在同一块对象里",
+            tags=("血量",),
+            created_at=datetime.now(UTC),
+        )
+        self.experiences.save(record)
+        context = self.service.build_memory_context("帮我改金币")
+        self.assertNotIn("修改血量", context)
+
+    def test_other_game_failure_without_keywords_is_skipped(self) -> None:
+        """检查不同游戏、描述也不相关的失败记录不会被带出。"""
+        self.failures.save(
+            FailureRecord(
+                game_key="other-game-key",
+                game_name="别的游戏",
+                engine="LÖVE",
+                cause=FailureCause.VALUE_NOT_IN_MEMORY,
+                summary="存档是加密的二进制文件",
+            )
+        )
+        context = self.service.build_memory_context("帮我改金币")
+        self.assertNotIn("已经失败过的做法", context)
 
     def test_failure_records_are_included(self) -> None:
         """检查失败记录会随上下文带出，提醒不要重复。"""

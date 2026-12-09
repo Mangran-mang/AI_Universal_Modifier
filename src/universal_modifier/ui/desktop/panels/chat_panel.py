@@ -2,9 +2,10 @@
 
 from collections.abc import Sequence
 from math import ceil
+import time
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent, QTextDocument, QTextOption, QWheelEvent
+from PySide6.QtGui import QInputMethodEvent, QKeyEvent, QTextDocument, QTextOption, QWheelEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -30,6 +31,8 @@ STREAM_RENDER_INTERVAL_MS = 60
 
 # 等待模型产出正文期间显示的占位文案。模型的推理过程一律不外露。
 THINKING_TEXT = "思考中…"
+# 「思考中」气泡的计时刷新间隔：让玩家看到确实在等，而不是卡死了。
+THINKING_TICK_MS = 1000
 
 # 正文是否边生成边显示。关闭时全程只显示「思考中…」，等回复完整后一次性显示，
 # 避免玩家看到半句话和中间过程的碎片。
@@ -80,9 +83,31 @@ def _preserve_line_breaks(text: str) -> str:
 
 
 class MessageInput(QPlainTextEdit):
-    """支持回车发送、Shift 加回车换行的输入框。"""
+    """支持回车发送、Shift 加回车换行的输入框。
+
+    Qt 只在文档为空时隐藏占位提示，而中文输入法组词阶段的拼音还在预编辑里、
+    没有进入文档，提示会和拼音叠在一起。这里在组词期间主动收起占位提示。
+    """
 
     submitted = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """初始化输入框并记录被临时收起的占位提示，初始化后返回空。"""
+        super().__init__(parent)
+        self._suspended_placeholder = ""
+
+    def inputMethodEvent(self, event: QInputMethodEvent) -> None:
+        """输入法组词时收起占位提示，组词结束后按内容恢复，返回空。"""
+        composing = bool(event.preeditString())
+        if composing and self.placeholderText():
+            self._suspended_placeholder = self.placeholderText()
+            self.setPlaceholderText("")
+        elif not composing and self._suspended_placeholder:
+            suspended = self._suspended_placeholder
+            self._suspended_placeholder = ""
+            if not self.toPlainText():
+                self.setPlaceholderText(suspended)
+        super().inputMethodEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """处理键盘事件，发送或换行后返回空。"""
@@ -247,6 +272,7 @@ class ChatPanel(QFrame):
     message_sent = Signal(str)
     new_run_requested = Signal()
     reset_memory_requested = Signal()
+    stop_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """构建消息区和输入区，初始化后返回空。"""
@@ -264,6 +290,7 @@ class ChatPanel(QFrame):
         self._stream_text = ""
         self._pending_stream_text = ""
         self._awaiting_first_token = False
+        self._thinking_started_at = 0.0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 20)
         layout.setSpacing(12)
@@ -320,6 +347,9 @@ class ChatPanel(QFrame):
         self.stream_timer.setSingleShot(True)
         self.stream_timer.setInterval(STREAM_RENDER_INTERVAL_MS)
         self.stream_timer.timeout.connect(self.flush_stream)
+        self.thinking_timer = QTimer(self)
+        self.thinking_timer.setInterval(THINKING_TICK_MS)
+        self.thinking_timer.timeout.connect(self._tick_thinking)
         self.scroll_area = QScrollArea()
         self.scroll_area.setObjectName("ChatHistory")
         self.scroll_area.setWidgetResizable(True)
@@ -371,6 +401,13 @@ class ChatPanel(QFrame):
         self.latest_button.clicked.connect(self.scroll_to_bottom)
         self.latest_button.hide()
         footer.addWidget(self.latest_button)
+        self.stop_button = QPushButton("停止")
+        self.stop_button.setObjectName("SmallButton")
+        self.stop_button.setToolTip("停止本轮分析，已完成的步骤会保留")
+        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_button.clicked.connect(self._request_stop)
+        self.stop_button.hide()
+        footer.addWidget(self.stop_button)
         footer.addWidget(self.send_button)
         input_layout.addLayout(footer)
         layout.addWidget(input_frame)
@@ -496,13 +533,23 @@ class ChatPanel(QFrame):
         """
         if self._stream_row is not None:
             return
-        row, content = self._create_message_row(THINKING_TEXT, is_user=False)
+        row, content = self._create_message_row(f"{THINKING_TEXT} 0 秒", is_user=False)
         self.messages_layout.insertWidget(self.messages_layout.count() - 1, row)
         self._stream_row = row
         self._stream_body = content
         self._stream_text = ""
         self._pending_stream_text = ""
         self._awaiting_first_token = True
+        self._thinking_started_at = time.monotonic()
+        self.thinking_timer.start()
+
+    def _tick_thinking(self) -> None:
+        """每秒刷新「思考中」气泡里的等待时长，更新后返回空。"""
+        if not self._awaiting_first_token or self._stream_body is None:
+            self.thinking_timer.stop()
+            return
+        elapsed = int(time.monotonic() - self._thinking_started_at)
+        self._stream_body.set_content(f"{THINKING_TEXT} {elapsed} 秒")
 
     def append_stream(self, text: str) -> None:
         """缓存流式文本并按固定间隔刷新气泡，更新后返回空。"""
@@ -523,6 +570,7 @@ class ChatPanel(QFrame):
         if self._awaiting_first_token:
             # 第一段正文到达，替换「思考中」占位而不是接在它后面
             self._awaiting_first_token = False
+            self.thinking_timer.stop()
             self._stream_text = pending
         else:
             self._stream_text += pending
@@ -533,6 +581,7 @@ class ChatPanel(QFrame):
     def finish_stream(self, final_text: str = "") -> None:
         """结束当前流式消息并用最终文本校准，完成后返回空。"""
         self.flush_stream()
+        self.thinking_timer.stop()
         if self._stream_row is None:
             if final_text.strip():
                 self.add_message(final_text, is_user=False)
@@ -555,6 +604,7 @@ class ChatPanel(QFrame):
     def cancel_stream(self) -> None:
         """移除未完成的气泡，让错误提示显示在对话末尾。"""
         self.stream_timer.stop()
+        self.thinking_timer.stop()
         if self._stream_row is not None:
             self.messages_layout.removeWidget(self._stream_row)
             self._stream_row.hide()
@@ -628,6 +678,8 @@ class ChatPanel(QFrame):
         self._update_send_button()
         self.new_run_button.setEnabled(not busy)
         self.reset_memory_action.setEnabled(not busy)
+        self.stop_button.setVisible(busy)
+        self.stop_button.setEnabled(busy)
         if busy:
             self.busy_label.setText(status_text or "正在处理，请稍等……")
             self.busy_label.show()
@@ -635,6 +687,13 @@ class ChatPanel(QFrame):
             self.busy_label.hide()
             if self.isVisible():
                 self.input.setFocus()
+
+    def _request_stop(self) -> None:
+        """请求停止本轮分析并给出即时反馈，完成后返回空。"""
+        self.stop_button.setEnabled(False)
+        self.busy_label.setText("正在停止本轮分析……")
+        self.busy_label.show()
+        self.stop_requested.emit()
 
     def _update_send_button(self) -> None:
         self.send_button.setEnabled(not self._busy and bool(self.input.toPlainText().strip()))

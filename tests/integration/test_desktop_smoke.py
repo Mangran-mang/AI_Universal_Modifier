@@ -246,6 +246,43 @@ class DesktopSmokeTest(unittest.TestCase):
         self.assertTrue(window.pack_button.isEnabled())
         window.close()
 
+    def test_scan_resume_hint_reaches_agent_history(self) -> None:
+        """检查恢复扫描的提示会进入页面存档和 Agent 历史，而不只是显示在界面。"""
+
+        class ScanAgentSession(FakeAgentSession):
+            """带未完成扫描摘要的测试会话。"""
+
+            def __init__(self, workspace) -> None:
+                """挂上可读取扫描摘要的测试服务，初始化后返回空。"""
+                super().__init__(workspace)
+                self.restored_messages: list[tuple[str, bool]] = []
+                self.toolkit.service.latest_scan_summary = (
+                    lambda: "上次的扫描还留着：int32 数值 500，候选 37 个。"
+                )
+
+        window = MainWindow(
+            self.store,
+            self.service,
+            self.settings,
+            self.api_keys,
+            build_experience_pack_service,
+            fake_agent_factory,
+        )
+        workspace = self.service.select_directory(self.temporary_directory.name)
+        window.activate_workspace(workspace)
+        page = window.current_session
+        session = ScanAgentSession(workspace)
+
+        window._append_resume_hint(page, session)
+
+        self.assertTrue(
+            any("上次的扫描还留着" in message.content for message in page.context_messages)
+        )
+        self.assertTrue(
+            any("上次的扫描还留着" in text for text, _is_user in session.restored_messages)
+        )
+        window.close()
+
     def test_missing_api_key_is_explained_without_network(self) -> None:
         """检查缺少 API Key 时给出提示且不会启动 Agent，并返回空。"""
         self.api_keys.keys.clear()

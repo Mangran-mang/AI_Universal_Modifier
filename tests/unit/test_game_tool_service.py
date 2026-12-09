@@ -355,6 +355,7 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("apply_modifier", tools)
         status = tools["get_game_status"].invoke({})
         self.assertIn("测试游戏.exe", str(status))
+        self.assertTrue(str(status).startswith("状态：ok"))
         self.assertIn("recall_modification_lessons", tools)
         self.assertIn("remember_modification_lesson", tools)
         scanned = tools["scan_game_value"].invoke(
@@ -381,6 +382,7 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
         self.service.record_modifier_effect(modifier.id, pending, True)
         lessons = tools["recall_modification_lessons"].invoke({})
         self.assertIn("为什么成功", str(lessons))
+        self.assertTrue(str(lessons).startswith("状态：ok"))
         remembered = tools["remember_modification_lesson"].invoke(
             {
                 "task": "测试游戏金币修改",

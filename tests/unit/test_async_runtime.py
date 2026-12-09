@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from concurrent.futures import CancelledError
 
 from universal_modifier.ui.desktop.async_runtime import AsyncTaskRunner
 
@@ -36,6 +37,23 @@ class AsyncTaskRunnerTest(unittest.TestCase):
         runner.shutdown()
         with self.assertRaises(RuntimeError):
             runner.run(noop(), timeout=1)
+
+    def test_submitted_task_can_be_cancelled(self) -> None:
+        """检查提交句柄可以被取消，取消后取结果会抛出取消异常。"""
+        runner = AsyncTaskRunner()
+
+        async def slow() -> str:
+            """长时间等待，给取消留出时间。"""
+            await asyncio.sleep(30)
+            return "完成"
+
+        try:
+            future = runner.submit(slow())
+            self.assertTrue(future.cancel())
+            with self.assertRaises(CancelledError):
+                future.result(timeout=5)
+        finally:
+            runner.shutdown()
 
 
 if __name__ == "__main__":

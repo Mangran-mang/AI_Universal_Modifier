@@ -52,7 +52,10 @@ from universal_modifier.domain.models.modifier import (
     ModifierValueType,
     PersistenceStatus,
 )
-from universal_modifier.domain.models.session_archive import SessionMessage
+from universal_modifier.domain.models.session_archive import (
+    MAX_CONTEXT_MESSAGES,
+    SessionMessage,
+)
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.domain.ports.modifier import ModificationResult, ModifierValidationResult
 from universal_modifier.infrastructure.agent.runtime.game_agent import AgentTurnResult, GameAgentSession
@@ -116,6 +119,8 @@ class MainWindow(QMainWindow):
         self._pack_services: dict[str, ExperiencePackService] = {}
         self._agent_sessions: dict[str, GameAgentSession] = {}
         self._agent_worker: AgentChatWorker | None = None
+        # 已请求停止、但工具线程还在收尾的上一轮，等它退出才允许开新一轮。
+        self._cancelled_worker: AgentChatWorker | None = None
         self._campaign_worker: CampaignGoldWorker | None = None
         self._agent_page: GameSessionPage | None = None
         self._agent_input = ""
@@ -412,6 +417,7 @@ class MainWindow(QMainWindow):
         )
         page.chat_panel.message_sent.connect(self.handle_user_message)
         page.chat_panel.reset_memory_requested.connect(lambda: self.reset_conversation_memory(page))
+        page.chat_panel.stop_requested.connect(self.cancel_agent_turn)
         page.modifier_panel.apply_requested.connect(self.apply_modifier_values)
         page.modifier_panel.validation_requested.connect(self.validate_persistent_modifier)
         page.modifier_panel.effect_reported.connect(
@@ -695,6 +701,9 @@ class MainWindow(QMainWindow):
             page.chat_panel.add_message("上一条还在处理中，请稍等几秒。", is_user=False)
             self.save_session_page(page)
             return
+        if self._cancelled_worker is not None and self._cancelled_worker.isRunning():
+            page.chat_panel.add_message("上一轮正在停止，请稍等一秒再发。", is_user=False)
+            return
         self.save_session_page(page)
 
         api_keys = self._api_key_store.load_all([self._settings.preset_id])
@@ -749,6 +758,10 @@ class MainWindow(QMainWindow):
             self.fail_agent_turn,
             Qt.ConnectionType.QueuedConnection,
         )
+        worker.cancelled.connect(
+            self.finish_cancelled_turn,
+            Qt.ConnectionType.QueuedConnection,
+        )
         worker.finished.connect(worker.deleteLater)
         self._agent_worker = worker
         self._agent_page = page
@@ -764,7 +777,11 @@ class MainWindow(QMainWindow):
         page: GameSessionPage,
         agent_session: GameAgentSession,
     ) -> None:
-        """把上次没做完的扫描提示补进对话，完成后返回空。"""
+        """把上次没做完的扫描提示补进对话和 AI 记忆，完成后返回空。
+
+        这条提示必须同时进入界面、页面存档和 Agent 历史。只显示在界面上时，
+        模型下一轮根本不知道上次的扫描还在，只能重新扫一遍。
+        """
         toolkit = getattr(agent_session, "toolkit", None)
         service = getattr(toolkit, "service", None)
         reader = getattr(service, "latest_scan_summary", None)
@@ -777,10 +794,26 @@ class MainWindow(QMainWindow):
         if not summary:
             return
         history = page.chat_panel.history_snapshot()
-        if history and not history[-1][1] and history[-1][0] == summary:
-            return
-        page.chat_panel.add_message(summary, is_user=False)
-        page.chat_panel.set_busy(False)
+        if not (history and not history[-1][1] and history[-1][0] == summary):
+            page.chat_panel.add_message(summary, is_user=False)
+            page.chat_panel.set_busy(False)
+        already_known = any(
+            message.role is MessageRole.ASSISTANT and message.content == summary
+            for message in page.context_messages
+        )
+        if not already_known:
+            page.context_messages = (
+                *page.context_messages,
+                SessionMessage(MessageRole.ASSISTANT, summary),
+            )[-MAX_CONTEXT_MESSAGES:]
+            try:
+                agent_session.restore_visible_history([
+                    (message.content, message.role is MessageRole.USER)
+                    for message in page.context_messages
+                ])
+            except (ValueError, RuntimeError, OSError):
+                # 记忆恢复失败不能挡住用户继续对话，界面上的提示已经显示。
+                pass
         self.save_session_page(page)
 
     def reset_conversation_memory(self, page: GameSessionPage) -> None:
@@ -918,11 +951,66 @@ class MainWindow(QMainWindow):
             if page.modifier_panel.current_definition is None:
                 page.modifier_panel.show_waiting_result("分析没有完成，右侧暂未生成修改器。")
         if page is not None:
+            # 这一轮没做成，必须让下一轮知道，否则模型会重新开始、重复同样的调用。
+            self._note_interrupted(page)
             self.save_session_page(page)
         self._agent_page = None
         self._agent_worker = None
         self._agent_input = ""
         self.status_label.setText("AI 分析未完成")
+
+    def cancel_agent_turn(self) -> None:
+        """请求停止当前一轮 AI 分析，完成后返回空。"""
+        worker = self._agent_worker
+        if worker is None:
+            return
+        worker.cancel()
+        self.status_label.setText("正在停止本轮分析")
+
+    def finish_cancelled_turn(self) -> None:
+        """结束被中止的一轮并记录中断状态，完成后返回空。"""
+        self.drain_agent_tokens()
+        self._stop_token_drain()
+        page = self._agent_page if self._page_is_alive(self._agent_page) else None
+        if page is not None:
+            page.chat_panel.cancel_stream()
+            page.chat_panel.set_busy(False)
+            page.chat_panel.add_message(
+                "已停止本轮分析。已经完成的步骤记下来了，你可以直接接着说。",
+                is_user=False,
+            )
+            self._note_interrupted(page)
+            self.save_session_page(page)
+        worker = self._agent_worker
+        self._agent_page = None
+        self._agent_worker = None
+        self._agent_input = ""
+        if worker is not None and worker.isRunning():
+            # 工具线程可能还在收尾，等它真正退出再放开下一轮。
+            self._cancelled_worker = worker
+            worker.finished.connect(self._release_cancelled_worker)
+        self.status_label.setText("本轮分析已停止")
+
+    def _release_cancelled_worker(self) -> None:
+        """被取消的线程真正结束后放开下一轮，避免并发改写共享会话状态。"""
+        worker = self._cancelled_worker
+        self._cancelled_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        page = self.current_session
+        if page is not None:
+            page.chat_panel.set_busy(False)
+
+    def _note_interrupted(self, page: GameSessionPage) -> None:
+        """把中断记进该游戏的任务状态，失败时不影响界面，完成后返回空。"""
+        session = self._agent_sessions.get(page.workspace.id)
+        recorder = getattr(session, "note_interrupted", None)
+        if not callable(recorder):
+            return
+        try:
+            recorder()
+        except (ValueError, RuntimeError, OSError):
+            return
 
     def open_experience_packs(self) -> None:
         """打开当前游戏的经验包管理窗口，完成后返回空。"""
@@ -1263,6 +1351,11 @@ class MainWindow(QMainWindow):
             return
         self._stop_token_drain()
         self._lock_timer.stop()
+        if self._agent_worker is not None and self._agent_worker.isRunning():
+            # 关闭窗口时正在分析的这一轮同样算「没做完」，要让下次启动知道。
+            self._agent_worker.cancel()
+            if self._agent_page is not None:
+                self._note_interrupted(self._agent_page)
         active_page = self.current_session
         for _workspace, page in self._sessions_by_workspace_id.values():
             if page is not active_page:
@@ -1271,6 +1364,7 @@ class MainWindow(QMainWindow):
             self.save_session_page(active_page)
         for worker in (
             self._agent_worker,
+            self._cancelled_worker,
             self._apply_worker,
             self._validation_worker,
         ):

@@ -164,14 +164,28 @@ def _extract_context_keywords(text: str) -> list[str]:
 
 
 def _matches_context_keywords(record: ExperienceRecord, keywords: list[str]) -> bool:
-    """判断一条经验是否命中任意检索词，返回布尔值。"""
+    """判断一条经验是否命中检索词，返回布尔值。
+
+    只在任务名、游戏名和标签里找命中。步骤和成功原因几乎每篇都含「数值」
+    「扫描」这类词，拿它们做匹配会把无关经验也判成相关。
+    """
     haystack = "\n".join(
         [
             record.task,
-            record.why_success,
             record.game_name,
             " ".join(record.tags),
-            " ".join(record.steps),
+        ]
+    ).casefold()
+    return any(keyword in haystack for keyword in keywords)
+
+
+def _matches_failure_keywords(record: FailureRecord, keywords: list[str]) -> bool:
+    """判断一条失败记录是否和本轮目标相关，返回布尔值。"""
+    haystack = "\n".join(
+        [
+            record.game_name,
+            record.cause_label,
+            record.summary,
         ]
     ).casefold()
     return any(keyword in haystack for keyword in keywords)
@@ -690,6 +704,25 @@ class GameToolService:
     def list_modifiers(self) -> list[ModifierDefinition]:
         """读取当前游戏已有修改器，并返回修改器列表。"""
         return self._modifiers.list_for_workspace(self.workspace.id)
+
+    def progress_snapshot(self) -> dict[str, object]:
+        """汇总本会话已经确定的进度事实，返回可供任务状态记录的字段。"""
+        plan = self._route_plan
+        route = ""
+        if plan is not None:
+            route = str(getattr(plan.route, "value", plan.route))
+        tried = tuple(
+            route_name
+            for route_name, count in sorted(self._route_failures.items())
+            if count > 0
+        )
+        return {
+            "inspected": self._inspected,
+            "planned": self._planned,
+            "route": route,
+            "scan_summary": self.latest_scan_summary(),
+            "tried_routes": tried,
+        }
 
     def latest_scan_summary(self) -> str:
         """返回上次未完成扫描的可读提示，没有可恢复会话时返回空文本。"""
@@ -1639,7 +1672,7 @@ class GameToolService:
             for section in (
                 self._context_preferences(),
                 self._context_lessons(user_input),
-                self._context_failures(),
+                self._context_failures(user_input),
             )
             if section
         ]
@@ -1666,7 +1699,12 @@ class GameToolService:
         return "\n".join(lines)
 
     def _context_lessons(self, user_input: str) -> str:
-        """按本轮输入匹配成功经验，返回精简段落；没有命中时退回最近的记录。"""
+        """按本轮输入匹配成功经验，返回精简段落；没有命中时返回空字符串。
+
+        宁可什么都不带，也不要因为没命中就退回最近几条：无关经验会被模型
+        当成适用方法直接照做，比空着危险得多。需要更多线索时由模型自己
+        调用 recall_modification_lessons 检索。
+        """
         try:
             candidates = self.recall_lessons("", True, 50)
         except (ValueError, RuntimeError, OSError):
@@ -1674,10 +1712,11 @@ class GameToolService:
         if not candidates:
             return ""
         keywords = _extract_context_keywords(user_input)
-        matched = [
+        records = [
             item for item in candidates if _matches_context_keywords(item, keywords)
-        ]
-        records = (matched or candidates)[:MEMORY_CONTEXT_EXPERIENCE_LIMIT]
+        ][:MEMORY_CONTEXT_EXPERIENCE_LIMIT]
+        if not records:
+            return ""
         lines = ["### 相关成功经验"]
         for record in records:
             scope = "通用" if record.scope is MethodScope.GENERAL else record.game_name
@@ -1693,16 +1732,30 @@ class GameToolService:
                 lines.append(f"  {prefix}{text}")
         return "\n".join(lines)
 
-    def _context_failures(self) -> str:
-        """读取同款或同引擎的失败记录，返回精简段落。"""
+    def _context_failures(self, user_input: str) -> str:
+        """读取与本轮目标相关的失败记录，返回精简段落。
+
+        同款游戏的失败记录一律带出；同引擎但不同游戏的，只有描述里出现
+        本轮关键词时才带出，避免把别人的坑当成自己的结论。
+        """
         try:
-            records = self.recall_failures(MEMORY_CONTEXT_FAILURE_LIMIT)
+            records = self.recall_failures(MEMORY_CONTEXT_FAILURE_LIMIT * 3)
         except (ValueError, RuntimeError, OSError):
             return ""
         if not records:
             return ""
+        keywords = _extract_context_keywords(user_input)
+        game_key = self._game_key()
+        relevant = [
+            record
+            for record in records
+            if record.game_key == game_key
+            or _matches_failure_keywords(record, keywords)
+        ][:MEMORY_CONTEXT_FAILURE_LIMIT]
+        if not relevant:
+            return ""
         lines = ["### 已经失败过的做法（不要重复）"]
-        for record in records:
+        for record in relevant:
             lines.append(
                 f"- {record.game_name}（{record.engine or '未知引擎'}）："
                 f"{record.cause_label}。{record.summary[:MEMORY_CONTEXT_SUMMARY_CHARS]}"

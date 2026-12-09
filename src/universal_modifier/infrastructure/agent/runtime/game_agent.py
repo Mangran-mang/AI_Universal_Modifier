@@ -1,12 +1,13 @@
 """使用 LangChain Agent 驱动游戏修改工具和对话历史。"""
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 
@@ -16,10 +17,23 @@ from universal_modifier.infrastructure.config.model_settings import (
 )
 from universal_modifier.domain.models.modifier import ModifierDefinition
 from universal_modifier.domain.models.session_archive import MAX_CONTEXT_MESSAGE_CHARS
+from universal_modifier.domain.models.task_state import (
+    MAX_QUESTION_CHARS,
+    MAX_TRACE_ENTRIES,
+    MAX_TRACE_SUMMARY_CHARS,
+    TaskState,
+    ToolTraceEntry,
+)
+from universal_modifier.domain.ports.task_state import TaskStateStore
 from universal_modifier.bootstrap.tool_container import GameToolkit
 
 # 各家模型把推理内容放在不同字段里，统一在这里识别。
 REASONING_KEYS = ("reasoning_content", "reasoning", "thinking")
+# 工具统一返回「状态：xxx」「摘要：xxx」两行，轨迹只保留这两行。
+TOOL_STATUS_PREFIX = "状态："
+TOOL_SUMMARY_PREFIX = "摘要："
+SENTENCE_PATTERN = re.compile(r"(?<=[。！？!?\n])")
+
 
 
 def _is_reasoning_chunk(chunk: Any) -> bool:
@@ -48,8 +62,8 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 
 工作规则：
 1. 按本机支持检测处理玩家选择的本地单人玩法。游戏含有可选联网功能时，按已指定的单人模式继续。支持检测明确拒绝时停止。
-2. 新任务先调用 inspect_game、plan_route。plan_route 返回的是可选清单而不是命令：可以任选一条、组合多条，清单外有更合适的做法也可以直接试。只有支持检测明确拒绝（反作弊）时才停止。直接使用玩家已给出的目标和画面数值，只补问当前步骤缺的信息。不要询问是网游还是单机、是否断网或是否坚持继续。云服务组件、一次写入无效、存档没有明文字段，都不能证明余额归属服务器。旧对话里的这种推断不要沿用。
-3. 系统提示末尾可能已经自动带出相关经验和失败记录，有就先按它判断，不必重复检索。需要更多细节或想看已启用的社区经验包时，再调用 recall_modification_lessons 补充。优先采用匹配游戏、版本和生效时机的实测经验。向玩家说明适用条件和已有验证，区分历史记录与本次操作。失败记录只适用于当时试过的路线。通用经验提供验证方法；社区经验只作参考。
+2. 新任务先调用 inspect_game、plan_route。plan_route 返回的是可选清单而不是命令：可以任选一条、组合多条，清单外有更合适的做法也可以直接试。只有支持检测明确拒绝（反作弊）时才停止。直接使用玩家已给出的目标和画面数值，只补问当前步骤缺的信息。不要询问是网游还是单机、是否断网或是否坚持继续。云服务组件、一次写入无效、存档没有明文字段，都不能证明余额归属服务器。旧对话里的这种推断不要沿用。系统提示末尾可能还带着程序记录的会话进度（做到哪一步、上次扫描还剩多少候选、上一轮每个工具返回什么状态），那是客观记录，直接接着做；但上面的数值不能当成本轮的实际值，玩家已经回答过的问题不要再问一遍。
+3. 系统提示末尾可能带出了与本轮目标直接相关的经验或失败记录，也可能什么都没有——程序只在明确命中时才带出。带出了就先按它判断；没带出、需要更多细节、或想看已启用的社区经验包时，调用 recall_modification_lessons 按目标检索，这是主要的检索通道，不要因为没看到自动记录就当作没有历史。优先采用匹配游戏、版本和生效时机的实测经验。向玩家说明适用条件和已有验证，区分历史记录与本次操作。失败记录只适用于当时试过的路线。通用经验提供验证方法；社区经验只作参考。
 4. **扫描前先判断这个数值是什么类型，再动手**，不要一上来就用 auto 盲试：
    - 先看已有信息：游戏引擎惯例（Godot 的 int 是 64 位、Unity 的数值多为 float 或 int32、LÖVE/Lua 多为 double）、你对该游戏或同类游戏的已知事实、recall_modification_lessons 里同款游戏的记录；
    - 拿不准时先调用 search_game_info 查这个游戏的公开资料（wiki、社区帖、别人写的修改器说明），重点找"货币/资源是什么类型""存档在哪""有没有已知改法"。查到线索就按线索定类型，但必须在游戏里用实际数值验证，网上的话只能当参考；查不到或没网，就按引擎惯例先试；
@@ -156,6 +170,51 @@ def message_content_text(content: object) -> str:
     return str(content).strip()
 
 
+def split_tool_status(text: str) -> tuple[str, str]:
+    """从工具返回文本里取出状态码和摘要，返回二元组。
+
+    工具统一返回「状态：xxx（说明）」「摘要：xxx」两行；没有这两种行时
+    退化成第一行文本，保证轨迹里始终有一句可读的结论。
+    """
+    status = ""
+    summary = ""
+    fallback = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not fallback:
+            fallback = line
+        if not status and line.startswith(TOOL_STATUS_PREFIX):
+            status = line[len(TOOL_STATUS_PREFIX) :].split("（")[0].strip()
+        elif not summary and line.startswith(TOOL_SUMMARY_PREFIX):
+            summary = line[len(TOOL_SUMMARY_PREFIX) :].strip()
+    if not summary:
+        summary = fallback
+    return status[:40], summary[:MAX_TRACE_SUMMARY_CHARS]
+
+
+def tool_trace_from_messages(messages: Sequence[BaseMessage]) -> tuple[ToolTraceEntry, ...]:
+    """把本轮的 ToolMessage 压缩成可注入下一轮的轨迹条目，返回元组。"""
+    entries: list[ToolTraceEntry] = []
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        status, summary = split_tool_status(message_content_text(message.content))
+        name = str(getattr(message, "name", "") or "未知工具")
+        entries.append(ToolTraceEntry(tool=name[:60], status=status, summary=summary))
+    return tuple(entries[-MAX_TRACE_ENTRIES:])
+
+
+def open_question_from_reply(reply: str) -> str:
+    """取回复里最后一个问句，作为留给玩家待确认的问题，返回文本。"""
+    for sentence in reversed(SENTENCE_PATTERN.split(reply.strip())):
+        text = sentence.strip()
+        if text.endswith(("？", "?")):
+            return text[:MAX_QUESTION_CHARS]
+    return ""
+
+
 class GameAgentSession:
     """维护一个游戏的对话历史和 LangChain 工具调用循环。"""
 
@@ -164,22 +223,33 @@ class GameAgentSession:
         toolkit: GameToolkit,
         agent_builder: AgentBuilder = default_agent_builder,
         callbacks: Sequence[BaseCallbackHandler] | None = None,
+        task_state_store: TaskStateStore | None = None,
     ) -> None:
-        """绑定工具集合并保存日志回调，初始化后返回空。"""
+        """绑定工具集合、日志回调和任务状态存储，初始化后返回空。"""
         self._toolkit = toolkit
         self._agent_builder = agent_builder
         self._callbacks = list(callbacks or [])
         self._history: list[BaseMessage] = []
+        self._task_state_store = task_state_store
+        self._task_state: TaskState | None = None
 
     @property
     def toolkit(self) -> GameToolkit:
         """返回当前游戏工具集，供右侧应用按钮复用。"""
         return self._toolkit
 
+    @property
+    def task_state(self) -> TaskState:
+        """返回当前任务进度，首次访问时从磁盘恢复，返回状态对象。"""
+        if self._task_state is None:
+            self._task_state = self._load_task_state()
+        return self._task_state
+
     def start_new_run(self) -> tuple[int, int]:
         """清空任务历史、旧局数据和调用预算，返回扫描与修改器清除数量。"""
         self._history.clear()
         self._toolkit.budget.begin_task()
+        self._reset_task_state()
         return self._toolkit.service.start_new_run()
 
     def restore_visible_history(self, messages: Sequence[tuple[str, bool]]) -> None:
@@ -226,15 +296,19 @@ class GameAgentSession:
         existing_ids = {item.id for item in self._toolkit.service.list_modifiers()}
         # 每轮带入的历史条数由用户在模型设置里决定，避免长对话把工具结果挤出窗口。
         limit = max(2, min(settings.context_messages, CONTEXT_MESSAGE_HARD_LIMIT))
+        state = self.task_state
+        # 预算是「一轮工具调用」的闸门，必须每轮清零；否则整个会话累计
+        # 到上限后，后面每一轮都会被拒绝，表现为 AI 忽然什么都不肯做。
+        self._restart_budget()
         agent = self._agent_builder(
             settings,
             api_key,
             self._toolkit.tools,
-            self._memory_context(text),
+            self._extra_context(state, text),
         )
         input_messages = [*self._history[-limit:], HumanMessage(content=text)]
         if on_token is not None and hasattr(agent, "astream"):
-            reply = await self._stream_agent(
+            reply, result_messages = await self._stream_agent(
                 agent,
                 input_messages,
                 on_token,
@@ -262,6 +336,7 @@ class GameAgentSession:
             AIMessage(content=reply[:MAX_CONTEXT_MESSAGE_CHARS]),
         ))
         self._history = self._history[-limit:]
+        self._record_turn(state, result_messages, reply)
         return AgentTurnResult(reply=reply, modifier=new_modifier)
 
     async def _stream_agent(
@@ -269,8 +344,8 @@ class GameAgentSession:
         agent: Any,
         input_messages: list[BaseMessage],
         on_token: Callable[[str], None],
-    ) -> str:
-        """流式执行 Agent 并收集最终状态，返回最终回复。"""
+    ) -> tuple[str, list[BaseMessage]]:
+        """流式执行 Agent 并收集最终状态，返回回复和最终消息列表。"""
         final_messages: list[BaseMessage] = list(input_messages)
         async for event in agent.astream(
             {"messages": input_messages},
@@ -295,7 +370,127 @@ class GameAgentSession:
                 text = message_content_text(getattr(chunk, "content", ""))
                 if text:
                     on_token(text)
-        return self._final_reply(final_messages)
+        return self._final_reply(final_messages), final_messages
+
+    def _extra_context(self, state: TaskState, user_input: str) -> str:
+        """把任务进度和检索到的历史记录拼成系统提示附录，返回文本。"""
+        blocks = [block for block in (state.render(), self._memory_context(user_input)) if block]
+        return "\n\n".join(blocks)
+
+    def _restart_budget(self) -> None:
+        """清空上一轮的工具调用计数，完成后返回空。"""
+        begin = getattr(getattr(self._toolkit, "budget", None), "begin_task", None)
+        if not callable(begin):
+            return
+        try:
+            begin()
+        except (ValueError, RuntimeError):
+            return
+
+    def _record_turn(
+        self,
+        state: TaskState,
+        messages: Sequence[BaseMessage],
+        reply: str,
+    ) -> None:
+        """把本轮工具轨迹和服务进度写回任务状态，完成后返回空。"""
+        snapshot = self._progress_snapshot()
+        self._task_state = state.next_turn(
+            inspected=self._as_bool(snapshot.get("inspected")),
+            planned=self._as_bool(snapshot.get("planned")),
+            route=self._as_text(snapshot.get("route")),
+            scan_summary=self._as_text(snapshot.get("scan_summary")),
+            open_question=open_question_from_reply(reply),
+            tried_routes=self._as_routes(snapshot.get("tried_routes")),
+            tool_trace=tool_trace_from_messages(messages),
+        )
+        self._save_task_state()
+
+    def note_interrupted(self) -> None:
+        """记录一次没做完的轮次，让下一轮知道上次停在哪里。
+
+        中断时拿不到最终消息列表，所以只按服务侧的客观事实刷新进度，
+        保留上一轮已有的工具轨迹。
+        """
+        snapshot = self._progress_snapshot()
+        self._task_state = self.task_state.next_turn(
+            inspected=self._as_bool(snapshot.get("inspected")),
+            planned=self._as_bool(snapshot.get("planned")),
+            route=self._as_text(snapshot.get("route")),
+            scan_summary=self._as_text(snapshot.get("scan_summary")),
+            interrupted=True,
+            tried_routes=self._as_routes(snapshot.get("tried_routes")),
+        )
+        self._save_task_state()
+
+    def _progress_snapshot(self) -> dict[str, object]:
+        """读取服务侧已经确定的进度事实，失败时返回空字典。"""
+        reader = getattr(self._toolkit.service, "progress_snapshot", None)
+        if not callable(reader):
+            return {}
+        try:
+            snapshot = reader()
+        except (ValueError, RuntimeError, OSError):
+            return {}
+        return snapshot if isinstance(snapshot, dict) else {}
+
+    @staticmethod
+    def _as_bool(value: object) -> bool | None:
+        """把可选进度字段转换为布尔值，缺失时返回空值。"""
+        return value if isinstance(value, bool) else None
+
+    @staticmethod
+    def _as_text(value: object) -> str | None:
+        """把可选进度字段转换为文本，缺失时返回空值。"""
+        return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _as_routes(value: object) -> tuple[str, ...] | None:
+        """把可选进度字段转换为路线元组，缺失时返回空值。"""
+        if not isinstance(value, (list, tuple)):
+            return None
+        return tuple(str(item) for item in value if isinstance(item, str))
+
+    def _workspace_id(self) -> str:
+        """读取当前游戏工作区标识，取不到时返回空字符串。"""
+        workspace = getattr(self._toolkit.service, "workspace", None)
+        workspace_id = getattr(workspace, "id", "")
+        return workspace_id if isinstance(workspace_id, str) else ""
+
+    def _load_task_state(self) -> TaskState:
+        """从磁盘恢复任务进度，没有记录或读取失败时返回空状态。"""
+        workspace_id = self._workspace_id()
+        store = self._task_state_store
+        if store is None or not workspace_id:
+            return TaskState(workspace_id=workspace_id)
+        try:
+            loaded = store.load(workspace_id)
+        except (OSError, ValueError, RuntimeError):
+            return TaskState(workspace_id=workspace_id)
+        return loaded if loaded is not None else TaskState(workspace_id=workspace_id)
+
+    def _save_task_state(self) -> None:
+        """把当前任务进度写回磁盘，失败时不影响本轮对话。"""
+        store = self._task_state_store
+        state = self._task_state
+        if store is None or state is None or not state.workspace_id:
+            return
+        try:
+            store.save(state)
+        except (OSError, ValueError, RuntimeError):
+            return
+
+    def _reset_task_state(self) -> None:
+        """清空任务进度并删除磁盘记录，完成后返回空。"""
+        workspace_id = self._workspace_id()
+        self._task_state = TaskState(workspace_id=workspace_id)
+        store = self._task_state_store
+        if store is None or not workspace_id:
+            return
+        try:
+            store.clear(workspace_id)
+        except (OSError, ValueError, RuntimeError):
+            return
 
     def _memory_context(self, user_input: str) -> str:
         """读取本轮相关经验和用户偏好，返回要拼进系统提示的文本。"""
