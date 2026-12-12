@@ -457,7 +457,7 @@ class ToolContainerTest(unittest.TestCase):
             preview = toolkit.service.preview_sqlite_change(
                 **args, location=second.location, new_value="75", expected_current="50",
             )
-            self.assertEqual(preview.path, second.path / "slot.DB")
+            self.assertEqual(preview.path, (second.path / "slot.DB").resolve())
             with self.assertRaisesRegex(ToolError, "确认"):
                 toolkit.service.apply_sqlite_change(
                     **args, location=second.location, new_value="75", expected_current="50",

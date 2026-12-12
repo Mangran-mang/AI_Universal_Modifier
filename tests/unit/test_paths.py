@@ -33,7 +33,7 @@ class ProgramDirectoryTest(unittest.TestCase):
             with mock.patch.object(sys, "frozen", True, create=True):
                 with mock.patch.object(sys, "executable", str(fake)):
                     self.assertEqual(
-                        paths.data_directory(), Path(temporary) / "data"
+                        paths.data_directory(), Path(temporary).resolve() / "data"
                     )
                     self.assertTrue((Path(temporary) / "data").is_dir())
 

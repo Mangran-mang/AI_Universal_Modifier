@@ -86,7 +86,7 @@ class MainExecutableTest(unittest.TestCase):
         (self.root / "Meme Mayhem_Data").mkdir()
         service = GameSelectionService(EmptyExplorer(), find_main_executable)
         workspace = service.select_directory(self.root)
-        self.assertEqual(workspace.executable_path, game)
+        self.assertEqual(workspace.executable_path, game.resolve())
         self.assertEqual(workspace.directory, self.root.resolve())
 
     def test_selection_service_without_finder_keeps_none(self) -> None:

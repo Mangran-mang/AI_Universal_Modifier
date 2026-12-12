@@ -81,7 +81,7 @@ class ModLocationTest(unittest.TestCase):
             MOD_FILES,
             location="roaming",
         )
-        self.assertEqual(destination, self.roaming / "Brotato" / "mods" / "TestMod")
+        self.assertEqual(destination, (self.roaming / "Brotato" / "mods" / "TestMod").resolve())
         self.assertTrue((destination / "main.gd").is_file())
         self.assertTrue((destination / "manifest.json").is_file())
 

@@ -23,12 +23,16 @@ class BackupRestoreTest(unittest.TestCase):
         self.save = game / "save.ini"
         self.save.write_bytes(b"gold=10\n")
         self.log = JsonlWriteAuditLog(root / "audit.jsonl")
-        self.files = FileModifierService(GameWorkspace("demo", None, game), root / "backups", self.log)
+        # 用同一目录的另一种写法，确保写入和恢复使用一致的规范路径。
+        backup_directory = game / ".." / "backups"
+        self.files = FileModifierService(GameWorkspace("demo", None, game), backup_directory, self.log)
         binding = FileFieldBinding(FileFormat.INI, self.save.name, ("gold",), ModifierValueType.INTEGER)
         self.files.apply(binding, 100, 10)
         self.entry = self.log.read_recent(files_only=True)[0]
 
     def test_restore_can_itself_be_undone(self):
+        backup = Path(self.entry.backup_path)
+        self.assertEqual(backup, backup.resolve())
         before = self.files.restore_backup(self.entry, lambda: None)
         self.assertEqual(before.read_bytes(), b"gold=100\n")
         self.assertEqual(self.save.read_bytes(), b"gold=10\n")

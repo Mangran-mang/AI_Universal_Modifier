@@ -61,7 +61,8 @@ class FileModifierService:
     ) -> None:
         """绑定游戏目录、备份目录和可选写入审计，初始化后返回空。"""
         self._workspace = workspace
-        self._backup_directory = backup_directory
+        # 写入审计前统一 Windows 短路径与长路径，恢复时仍严格检查路径归属。
+        self._backup_directory = backup_directory.resolve()
         self._audit = audit
         self._save_roots: dict[str, Path] = {}
 

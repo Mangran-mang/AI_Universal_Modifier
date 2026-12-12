@@ -398,7 +398,7 @@ class DesktopSmokeTest(unittest.TestCase):
                 self.assertEqual(prompt.call_count, int(mode == "persistent"))
                 if prompt.called:
                     preview = prompt.call_args.args[1]
-                    self.assertEqual(preview.path, save)
+                    self.assertEqual(preview.path, save.resolve())
                     self.assertIn("100 → 200", preview.detail)
                 applied = approve and mode == "persistent"
                 self.assertEqual(save.read_bytes(), b"gold=200\n" if applied else b"gold=100\n")
