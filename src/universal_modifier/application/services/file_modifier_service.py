@@ -1,6 +1,9 @@
 """预览、备份并提交存档或配置文件里的字段修改。"""
 
 import difflib
+from hashlib import file_digest
+import shutil
+from collections.abc import Callable
 import os
 import re
 import tempfile
@@ -13,11 +16,14 @@ from universal_modifier.domain.models.audit import WriteAuditEvent, WriteChannel
 from universal_modifier.domain.models.file_target import (
     ROOT_INSTALL,
     ROOT_LABELS,
+    SAVE_FILE_SUFFIXES,
+    SQLITE_SUFFIXES,
     FileFieldBinding,
     FileFormat,
 )
 from universal_modifier.domain.models.modifier import ModifierScalar, ModifierValueType
 from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.domain.models.write_manifest import WriteManifestEntry
 from universal_modifier.domain.ports.audit import WriteAuditLog
 from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
 from universal_modifier.infrastructure.game.files.ini_document import IniDocument
@@ -27,13 +33,21 @@ from universal_modifier.domain.models.sqlite_target import (
     SqliteFieldBinding,
 )
 from universal_modifier.infrastructure.game.files.sqlite_store import (
-    backup_database,
     inspect_database,
     read_value,
     update_value,
 )
 
 MAX_DIFF_LINES = 20
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def _has_sidecars(path: Path) -> bool:
+    return any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
 
 
 class FileModifierService:
@@ -198,8 +212,11 @@ class FileModifierService:
             )
         document.write(binding.selector, new_value)
         updated = document.render()
-        backup_path = self._backup(path, original, binding.encoding)
-        _atomic_write(path, updated, binding.encoding)
+        raw = path.read_bytes()
+        if raw.decode(binding.encoding) != original:
+            raise ValueError("存档在生成修改期间发生变化，已停止写入")
+        backup_path = self._backup(path, raw)
+        _atomic_write(path, updated, binding.encoding, raw)
 
         check, _text = self._load(path, binding.format, binding.encoding)
         if not _same_value(
@@ -324,16 +341,10 @@ class FileModifierService:
         path = self.resolve_target(binding.relative_path, binding.root)
         if not path.is_file():
             raise ValueError(f"没有找到数据库文件：{binding.relative_path}")
-        old_value = self._normalize(
-            read_value(
-                path,
-                binding.table,
-                binding.column,
-                binding.key_column,
-                binding.key_value,
-            ),
-            binding.value_type,
+        raw = read_value(
+            path, binding.table, binding.column, binding.key_column, binding.key_value,
         )
+        old_value = self._normalize(raw, binding.value_type)
         if not _same_value(old_value, expected_current):
             return FileChangeResult(
                 success=False,
@@ -342,7 +353,7 @@ class FileModifierService:
                     f"和你确认的 {expected_current} 不一致，已停止写入"
                 ),
             )
-        backup_path = backup_database(path, self._backup_target(path))
+        backup_path = self._backup_target(path)
         update_value(
             path,
             binding.table,
@@ -350,6 +361,8 @@ class FileModifierService:
             binding.key_column,
             binding.key_value,
             self._coerce_for_write(new_value, binding.value_type),
+            expected=raw,
+            backup_path=backup_path,
         )
         verified = self._normalize(
             read_value(
@@ -430,7 +443,18 @@ class FileModifierService:
         """把一次文件写入尝试记入审计日志，未配置审计时返回空。"""
         if self._audit is None:
             return
+        target_digest = backup_digest = ""
+        if success and backup_path and target_path:
+            try:
+                target = Path(target_path)
+                if not (target.suffix.lower() in SQLITE_SUFFIXES and _has_sidecars(target)):
+                    target_digest = _digest(target)
+                    backup_digest = _digest(Path(backup_path))
+            except OSError:
+                detail += "。文件摘要读取失败，不能自动恢复"
         event = WriteAuditEvent(
+            target_digest=target_digest,
+            backup_digest=backup_digest,
             workspace_id=self._workspace.id,
             modifier_id="",
             channel=channel,
@@ -450,10 +474,66 @@ class FileModifierService:
         except OSError:
             return
 
+    def restore_backup(self, entry: WriteManifestEntry, ensure_closed: Callable[[], None]) -> Path:
+        """只接受当前工作区的完整记录。核对两端摘要，再备份现状并原子替换。"""
+        if not entry.can_restore or entry.workspace_id != self._workspace.id:
+            raise ValueError("缺少校验记录或游戏不匹配，不能自动恢复")
+        target = Path(entry.target_path)
+        backup = Path(entry.backup_path)
+        roots = (self._workspace.directory, *self._save_roots.values())
+        if (not target.is_absolute() or target.resolve() != target
+                or not any(root.resolve() in target.parents for root in roots)
+                or target.suffix.lower() not in SAVE_FILE_SUFFIXES):
+            raise ValueError("原文件不在当前游戏已确认的存档目录内")
+        if (not backup.is_absolute() or backup.resolve() != backup
+                or self._backup_directory.resolve() not in backup.parents
+                or not backup.name.endswith("_" + target.name) or backup == target):
+            raise ValueError("备份不属于当前备份目录或文件名不匹配")
+
+        def check_target() -> None:
+            ensure_closed()
+            if target.suffix.lower() in SQLITE_SUFFIXES and _has_sidecars(target):
+                raise ValueError("数据库仍有事务文件，请正常关闭游戏和数据库工具后再试")
+            if target.resolve() != target or _digest(target) != entry.target_digest:
+                raise ValueError("文件已有新进度或被其他程序改动，已停止恢复")
+
+        started = time.perf_counter()
+        check_target()
+        if _digest(backup) != entry.backup_digest:
+            raise ValueError("备份内容已变化，不能恢复")
+        before = self._backup_target(target)
+        with target.open("rb") as source, before.open("xb") as copy:
+            shutil.copyfileobj(source, copy)
+            copy.flush()
+            os.fsync(copy.fileno())
+        if _digest(before) != entry.target_digest:
+            raise ValueError("恢复前备份校验失败，原文件未改动")
+        handle, name = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+        staged = Path(name)
+        try:
+            with os.fdopen(handle, "wb") as dest, backup.open("rb") as source:
+                shutil.copyfileobj(source, dest)
+                dest.flush()
+                os.fsync(dest.fileno())
+            if _digest(staged) != entry.backup_digest:
+                raise ValueError("恢复副本校验失败，原文件未改动")
+            check_target()
+            os.replace(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+        if _digest(target) != entry.backup_digest:
+            raise ValueError(f"恢复后校验失败，已保留此前版本 {before}")
+        self._record_write(
+            field_name="恢复备份", relative_path=target.name, new_value=backup.name,
+            channel=WriteChannel.LOCAL_UI, started=started, success=True,
+            detail="已恢复并校验，恢复前版本已另外备份", target_path=str(target), backup_path=str(before),
+        )
+        return before
+
     def _load(self, path: Path, file_format: FileFormat, encoding: str):
         """按格式读取并解析文档，返回文档对象和原始文本。"""
         try:
-            with path.open(encoding=encoding) as stream:
+            with path.open(encoding=encoding, newline="") as stream:
                 text = stream.read(8 * 1024 * 1024 + 1)
         except UnicodeDecodeError as error:
             raise ValueError(
@@ -481,10 +561,15 @@ class FileModifierService:
             raise ValueError("这个字段在文件里不是文本")
         return value
 
-    def _backup(self, path: Path, original: str, encoding: str) -> Path:
+    def _backup(self, path: Path, original: bytes) -> Path:
         """把原文件内容备份到备份目录，返回备份文件路径。"""
         backup_path = self._backup_target(path)
-        backup_path.write_text(original, encoding=encoding)
+        with backup_path.open("xb") as stream:
+            stream.write(original)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if backup_path.read_bytes() != original:
+            raise ValueError("备份校验失败，原存档未改动")
         return backup_path
 
     def _backup_target(self, path: Path) -> Path:
@@ -570,7 +655,7 @@ def _build_diff(original: str, updated: str) -> str:
     return "\n".join(diff_lines)
 
 
-def _atomic_write(path: Path, text: str, encoding: str) -> None:
+def _atomic_write(path: Path, text: str, encoding: str, original: bytes) -> None:
     """先写临时文件再替换，避免断电导致文件损坏。"""
     handle, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -582,7 +667,8 @@ def _atomic_write(path: Path, text: str, encoding: str) -> None:
             file.write(text)
             file.flush()
             os.fsync(file.fileno())
+        if path.read_bytes() != original:
+            raise ValueError("存档已改变，请重新预览")
         os.replace(temporary_name, path)
-    except OSError:
+    finally:
         Path(temporary_name).unlink(missing_ok=True)
-        raise

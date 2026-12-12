@@ -1,6 +1,8 @@
 """模组装到游戏目录外（例如 AppData）时的测试。"""
 
 import json
+from types import SimpleNamespace
+from universal_modifier.application.services.write_confirmation import write_confirmation
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,11 +34,12 @@ class ModLocationTest(unittest.TestCase):
             executable_path=None,
             directory=self.game,
         )
+        self.enterContext(write_confirmation(lambda preview: True))
         self.files = FileModifierService(self.workspace, self.root / "backup")
         self.files.register_save_roots({"roaming": self.roaming})
         self.service = GameToolService(
             workspace=self.workspace,
-            runtime=None,
+            runtime=SimpleNamespace(inspect=lambda _: SimpleNamespace(running=False)),
             memory=None,
             scan_sessions=None,
             modifiers=None,
@@ -44,6 +47,29 @@ class ModLocationTest(unittest.TestCase):
             experiences=None,
             files=self.files,
         )
+
+    def test_no_write_when_running_or_probe_failed(self) -> None:
+        path = self.game / "state.ini"
+        path.write_bytes(b"coins=1\n")
+        self.service._runtime.inspect = lambda _: SimpleNamespace(running=True)
+        with self.assertRaisesRegex(ToolError, "正在运行"):
+            self.service.apply_file_change(path.name, "ini", "coins", "2", "1")
+        def fail(_):
+            raise OSError("runtime unavailable")
+        self.service._runtime.inspect = fail
+        with self.assertRaisesRegex(ToolError, "无法检查"):
+            self.service.apply_file_change(path.name, "ini", "coins", "2", "1")
+        self.assertEqual(path.read_bytes(), b"coins=1\n")
+
+    def test_recheck_after_confirmation(self) -> None:
+        path = self.game / "state.ini"
+        path.write_bytes(b"coins=1\n")
+        def change_during_prompt(preview):
+            path.write_bytes(b"coins=1\nlevel=2\n")
+            return True
+        with write_confirmation(change_during_prompt), self.assertRaisesRegex(ToolError, "发生变化"):
+            self.service.apply_file_change(path.name, "ini", "coins", "2", "1")
+        self.assertEqual(path.read_bytes(), b"coins=1\nlevel=2\n")
 
     def test_installs_into_registered_root(self) -> None:
         """检查模组能装到 Roaming 下的模组目录，并返回空。"""

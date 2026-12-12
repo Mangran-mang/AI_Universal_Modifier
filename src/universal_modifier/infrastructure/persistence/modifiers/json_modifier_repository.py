@@ -42,6 +42,18 @@ class JsonModifierRepository:
         safe_name = (safe_name or "未命名游戏")[:40]
         data_directory.mkdir(parents=True, exist_ok=True)
         self._path = data_directory / f"{safe_name}__{workspace.id[:8]}.json"
+        # 会话显示名可修改。按完整工作区标识找回重命名前的存档。
+        if not self._path.exists():
+            for previous in data_directory.glob(f"*__{workspace.id[:8]}.json"):
+                try:
+                    if previous.stat().st_size > MAX_FILE_BYTES:
+                        continue
+                    data = json.loads(previous.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("workspace_id") == workspace.id:
+                        self._path = previous
+                        break
+                except (OSError, ValueError):
+                    continue
 
     @property
     def path(self) -> Path:
@@ -88,6 +100,18 @@ class JsonModifierRepository:
             except (KeyError, TypeError, ValueError):
                 continue
         return modifiers
+
+    def delete(self, workspace_id: str, modifier_id: str) -> bool:
+        if workspace_id != self._workspace.id:
+            return False
+        with _FILE_LOCK:
+            document = self._read_document(strict=True)
+            for index, item in enumerate(document["modifiers"]):
+                if isinstance(item, dict) and item.get("id") == modifier_id:
+                    del document["modifiers"][index]
+                    self._atomic_write(document)
+                    return True
+        return False
 
     def reset_for_new_run(self, workspace_id: str) -> int:
         """删除临时项并清空持久项运行地址，返回删除的临时项数量。"""

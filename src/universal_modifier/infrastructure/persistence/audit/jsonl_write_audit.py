@@ -32,6 +32,8 @@ class JsonlWriteAuditLog:
             "目标": event.target_description,
             "路径": event.target_path,
             "备份": event.backup_path,
+            "写后摘要": event.target_digest,
+            "备份摘要": event.backup_digest,
             "进程号": event.process_id,
             "字段": list(event.requested_fields),
             "目标值": event.requested_values[:MAX_DETAIL_LENGTH],
@@ -48,7 +50,7 @@ class JsonlWriteAuditLog:
         except OSError:
             return
 
-    def read_recent(self, limit: int = 200) -> list[WriteManifestEntry]:
+    def read_recent(self, limit: int = 200, *, files_only: bool = False) -> list[WriteManifestEntry]:
         """读取最近的写入记录，返回按时间倒序的清单条目。"""
         if not self._log_path.exists():
             return []
@@ -57,14 +59,14 @@ class JsonlWriteAuditLog:
         except OSError:
             return []
         entries: list[WriteManifestEntry] = []
-        for line in text.splitlines()[-max(1, limit):]:
+        for line in reversed(text.splitlines()):
             if not line.strip():
                 continue
             try:
                 data = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or (files_only and not data.get("路径")):
                 continue
             fields = data.get("字段")
             entries.append(
@@ -72,6 +74,9 @@ class JsonlWriteAuditLog:
                     recorded_at=str(data.get("时间", "")),
                     game_name=str(data.get("游戏") or data.get("工作区") or ""),
                     event=str(data.get("事件", "")),
+                    workspace_id=str(data.get("工作区", "")),
+                    target_digest=str(data.get("写后摘要", "")),
+                    backup_digest=str(data.get("备份摘要", "")),
                     target_path=str(data.get("路径", "")),
                     backup_path=str(data.get("备份", "")),
                     fields=tuple(str(item) for item in fields)
@@ -82,7 +87,8 @@ class JsonlWriteAuditLog:
                     detail=str(data.get("说明", "")),
                 )
             )
-        entries.reverse()
+            if len(entries) >= max(1, limit):
+                break
         return entries
 
     def _rotate(self) -> None:

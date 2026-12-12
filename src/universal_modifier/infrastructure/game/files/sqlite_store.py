@@ -15,7 +15,6 @@ from universal_modifier.domain.models.sqlite_target import (
 )
 
 SQLITE_HEADER = b"SQLite format 3\x00"
-SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
 class SqliteError(ValueError):
@@ -88,16 +87,24 @@ def update_value(
     key_column: str,
     key_value: str,
     value: int | float | str,
+    *,
+    expected: int | float | str | None = None,
+    backup_path: Path | None = None,
 ) -> None:
     """更新一行的字段值并提交，失败时抛出可读错误。"""
     try:
-        conn = sqlite3.connect(str(path), timeout=2.0)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=2.0)
     except sqlite3.DatabaseError as error:
         raise SqliteError(f"无法打开数据库：{error}") from error
     try:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             _require_column(conn, table, column)
             _require_column(conn, table, key_column)
+            if expected is not None and _select_one(conn, table, column, key_column, key_value)[0] != expected:
+                raise SqliteError("数据库在确认后发生变化，请重新预览")
+            if backup_path is not None:
+                backup_database(path, backup_path)
             cursor = conn.execute(
                 f"UPDATE {_quote(table)} SET {_quote(column)} = ? "
                 f"WHERE {_quote(key_column)} = ?",
@@ -118,16 +125,19 @@ def update_value(
 
 
 def backup_database(path: Path, target: Path) -> Path:
-    """把数据库连同 WAL 附属文件一起复制到备份位置，返回备份主文件路径。"""
+    """用独立只读连接合并 WAL，生成无需附属文件的完整备份。"""
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(path, target)
-    for suffix in SIDECAR_SUFFIXES:
-        sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists():
-            try:
-                shutil.copy2(sidecar, target.with_name(target.name + suffix))
-            except OSError:
-                continue
+    with target.open("xb"):
+        pass
+    try:
+        if path.with_name(path.name + "-wal").exists():
+            with closing(_connect_readonly(path)) as source, closing(sqlite3.connect(target)) as dest:
+                source.backup(dest)
+        else:
+            shutil.copyfile(path, target)
+    except (OSError, sqlite3.Error) as error:
+        target.unlink(missing_ok=True)
+        raise SqliteError(f"数据库备份失败，已停止写入：{error}") from error
     return target
 
 
@@ -135,7 +145,7 @@ def _connect_readonly(path: Path) -> sqlite3.Connection:
     """以只读方式打开数据库，返回连接。"""
     try:
         return sqlite3.connect(
-            f"file:{path.as_posix()}?mode=ro",
+            path.resolve().as_uri() + "?mode=ro",
             uri=True,
             timeout=1.0,
         )

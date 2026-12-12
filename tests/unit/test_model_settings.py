@@ -25,6 +25,16 @@ class ModelSettingsStoreTest(unittest.TestCase):
             store.save(expected)
             self.assertEqual(store.load(), expected)
 
+    def test_search_requires_opt_in(self) -> None:
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            store = ModelSettingsStore(path)
+            path.write_text('{"preset_id":"deepseek-chat","web_search_enabled":"true"}', encoding="utf-8")
+            self.assertFalse(store.load().web_search_enabled)
+            store.save(replace(store.load(), web_search_enabled=True))
+            self.assertTrue(store.load().web_search_enabled)
+
     def test_invalid_configuration_returns_none(self) -> None:
         """检查损坏配置被当作首次启动处理，并返回空。"""
         with tempfile.TemporaryDirectory() as directory:

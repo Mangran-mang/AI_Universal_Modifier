@@ -2,6 +2,10 @@
 
 import asyncio
 import threading
+from queue import Empty, SimpleQueue
+
+from universal_modifier.application.services.write_confirmation import WritePreview, write_confirmation
+from universal_modifier.domain.models.task_state import TurnContext
 from concurrent.futures import CancelledError, Future
 from pathlib import Path
 
@@ -86,6 +90,7 @@ class AgentChatWorker(QThread):
         api_key: str,
         async_runner: AsyncTaskRunner,
         parent=None,
+        turn_context: TurnContext = TurnContext(),
     ) -> None:
         """保存本轮对话参数和共享异步循环，初始化线程后返回空。"""
         super().__init__(parent)
@@ -98,18 +103,45 @@ class AgentChatWorker(QThread):
         self._token_buffer: list[str] = []
         self._stop_requested = threading.Event()
         self._future: Future | None = None
+        self._turn_context = turn_context
+        self._prompts: SimpleQueue[tuple[WritePreview, Future[bool]]] = SimpleQueue()
+        self._prompts_closed = threading.Event()
+
+    def _request_write(self, preview: WritePreview) -> bool:
+        """工具线程等待 UI 响应，取消或退出后不接受迟到的确认。"""
+        if self._prompts_closed.is_set() or self._turn_context.intent != "persistent":
+            return False
+        response: Future[bool] = Future()
+        self._prompts.put((preview, response))
+        while not self._prompts_closed.is_set():
+            try:
+                approved = response.result(timeout=0.1)
+            except TimeoutError:
+                continue
+            if not approved:
+                self._prompts_closed.set()
+            return approved and not self._prompts_closed.is_set()
+        return False
+
+    def next_write_prompt(self) -> tuple[WritePreview, Future[bool]] | None:
+        if self._prompts_closed.is_set():
+            return None
+        try:
+            return self._prompts.get_nowait()
+        except Empty:
+            return None
+
+    async def _send(self) -> AgentTurnResult:
+        with write_confirmation(self._request_write):
+            return await self._session.send(
+                self._user_input, self._settings, self._api_key,
+                on_token=self.collect_token, turn_context=self._turn_context,
+            )
 
     def run(self) -> None:
         """在共享事件循环执行 Agent 调用并发送结果，结束后返回空。"""
         try:
-            future = self._async_runner.submit(
-                self._session.send(
-                    self._user_input,
-                    self._settings,
-                    self._api_key,
-                    on_token=self.collect_token,
-                )
-            )
+            future = self._async_runner.submit(self._send())
             # 先挂上句柄再检查停止标记，避免「点停止」和「刚提交」之间漏掉取消。
             self._future = future
             if self._stop_requested.is_set():
@@ -124,6 +156,8 @@ class AgentChatWorker(QThread):
                 return
             self.failed.emit(friendly_agent_error(error))
             return
+        finally:
+            self._prompts_closed.set()
         if self._stop_requested.is_set():
             self.cancelled.emit()
             return
@@ -134,6 +168,7 @@ class AgentChatWorker(QThread):
 
         取消只保证不再把结果推给界面；已经进入工具线程的调用会自然跑完再结束。
         """
+        self._prompts_closed.set()
         self._stop_requested.set()
         future = self._future
         if future is not None:

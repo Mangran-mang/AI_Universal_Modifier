@@ -33,3 +33,5 @@ class WriteAuditEvent:
     target_path: str = ""
     backup_path: str = ""
     recorded_at: datetime = field(default_factory=utc_now)
+    target_digest: str = ""
+    backup_digest: str = ""

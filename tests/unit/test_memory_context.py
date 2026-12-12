@@ -1,5 +1,7 @@
 """每轮自动带出历史记录的单元测试。"""
 
+from dataclasses import replace
+from types import SimpleNamespace
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -84,6 +86,27 @@ class MemoryContextTest(unittest.TestCase):
     def test_empty_when_nothing_is_stored(self) -> None:
         """检查没有任何记录时返回空字符串，不产生额外提示。"""
         self.assertEqual(self.service.build_memory_context("改金币"), "")
+
+    def test_verified_matches_rank_first_and_old_versions_are_filtered(self) -> None:
+        self.service._identity = SimpleNamespace(
+            inspect=lambda _: SimpleNamespace(executable_sha256="current", engine="test")
+        )
+        lesson = self._lesson("金币", ("金币",))
+        old = replace(lesson, executable_sha256="old", task="金币旧版")
+        checked = replace(lesson, executable_sha256="current", source="user_confirmed",
+                          task="金币实测", trial_key="gold")
+        for item in (lesson, old, checked):
+            self.experiences.save(item)
+        records = self.service.recall_lessons()
+        self.assertEqual([r.task for r in records], ["金币实测", "金币"])
+        for _ in range(2):
+            self.failures.save(FailureRecord(
+                game_key=lesson.game_key, game_name="小丑牌", engine="test",
+                cause=FailureCause.NO_GAME_EFFECT, summary="金币无效", executable_sha256="current",
+                trial_key="gold", source="user_confirmed",
+            ))
+        self.assertEqual(self.service.recall_lessons()[0].task, "金币")
+        self.assertIn("失败 2 次", self.service.build_memory_context("改金币"))
 
     def test_preferences_are_always_included(self) -> None:
         """检查偏好不依赖关键词，任何输入都会带上。"""

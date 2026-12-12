@@ -16,6 +16,16 @@ class WriteManifestEntry:
     values: str = ""
     success: bool = True
     detail: str = ""
+    workspace_id: str = ""
+    target_digest: str = ""
+    backup_digest: str = ""
+
+    @property
+    def can_restore(self) -> bool:
+        return bool(
+            self.success and self.workspace_id and self.target_path and self.backup_path
+            and self.target_digest and self.backup_digest
+        )
 
     @property
     def is_file_write(self) -> bool:

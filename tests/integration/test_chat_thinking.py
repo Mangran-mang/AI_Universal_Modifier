@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -50,6 +51,38 @@ class ChatThinkingTest(unittest.TestCase):
         body = panel._stream_body
         panel.finish_stream("金币当前是 212，想改成多少？")
         self.assertEqual(body.toPlainText(), "金币当前是 212，想改成多少？")
+
+    def test_buffered_chunks_keep_elapsed_time_until_cancel(self) -> None:
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        with patch("universal_modifier.ui.desktop.panels.chat_panel.time.monotonic") as clock:
+            clock.return_value = 100.0
+            panel.begin_stream()
+            for seconds in (2, 7):
+                clock.return_value = 100.0 + seconds
+                panel.append_stream("片段")
+                panel.flush_stream()
+                self.assertTrue(panel.thinking_timer.isActive())
+                panel._tick_thinking()
+                self.assertEqual(panel._stream_body.toPlainText(), f"{THINKING_TEXT} {seconds} 秒")
+            panel.cancel_stream()
+            self.assertFalse(panel.thinking_timer.isActive())
+            panel.begin_stream()
+            panel._tick_thinking()
+            self.assertEqual(panel._stream_body.toPlainText(), f"{THINKING_TEXT} 0 秒")
+            panel.cancel_stream()
+
+    @patch("universal_modifier.ui.desktop.panels.chat_panel.RENDER_STREAM_LIVE", True)
+    def test_live_text_stops_and_replaces_timer(self) -> None:
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        panel.begin_stream()
+        panel.append_stream("正文")
+        panel.flush_stream()
+        self.assertFalse(panel.thinking_timer.isActive())
+        panel._tick_thinking()
+        self.assertEqual(panel._stream_body.toPlainText(), "正文")
+        panel.finish_stream()
 
     def test_reasoning_chunks_are_detected(self) -> None:
         """检查各家模型的推理字段都能被识别，并返回空。"""

@@ -176,7 +176,7 @@ def format_experiences(records: list[ExperienceRecord]) -> str:
             f"为什么成功：{record.why_success}\n"
             f"步骤：\n{steps}\n"
             f"标签：{'、'.join(record.tags) or '无'}\n"
-            f"来源：{_experience_source(record.source)}"
+            f"来源：{record.verification_label if record.source == 'user_confirmed' else _experience_source(record.source)}"
         )
         if record.evidence:
             block += f"\n验证记录：{record.evidence}"

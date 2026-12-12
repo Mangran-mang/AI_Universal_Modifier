@@ -13,14 +13,10 @@ from PySide6.QtWidgets import (
 from universal_modifier.domain.models.write_manifest import WriteManifestEntry
 
 INTRO_LINES = (
-    "本工具只会写入下面两类位置：",
+    "此处展示近期存档、配置和 SQLite 写入记录。",
     "",
-    "1. 自己的数据目录（data\\）：模型设置、会话记录、修改器、经验库、日志、备份。",
-    "2. 你自己确认过的游戏存档文件，每一条都逐项列在下面。",
-    "",
-    "不会写入系统目录、程序目录或任何你没确认过的路径。",
-    "每次改动游戏文件前都会先备份，备份文件也在 data\\备份\\ 下。",
-    "",
+    "备份位置通常在 data\\备份\\ 下。恢复前请退出游戏，先保留现有存档。",
+    "资源包备份保存在资源旁的专用目录。模组与资源包操作不在本清单内。",
 )
 
 
@@ -66,7 +62,7 @@ def _render(
         lines.insert(3, "")
     file_entries = [item for item in entries if item.is_file_write]
     if not file_entries:
-        lines.append("目前还没有修改过任何游戏文件。")
+        lines.append("近期记录里还没有修改过任何游戏文件。")
         return "\n".join(lines)
 
     lines.append(f"文件写入记录共 {len(file_entries)} 条，最新的在最上面：")
@@ -82,7 +78,7 @@ def _render(
         if entry.backup_path:
             lines.append(f"  备份：{entry.backup_path}")
         else:
-            lines.append("  备份：无（本次没有实际写入）")
+            lines.append("  备份：未记录备份路径")
         if entry.detail:
             lines.append(f"  说明：{entry.detail}")
         lines.append("")

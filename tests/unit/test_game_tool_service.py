@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from universal_modifier.application.services.write_confirmation import write_confirmation
 
 from universal_modifier.application.services.game_tool_service import (
     MAX_ROUTE_FAILURES,
@@ -326,6 +327,25 @@ class GameToolServiceTest(unittest.IsolatedAsyncioTestCase):
         session = self.service.scan_value("auto", "14")
         self.assertEqual(session.value_type.value, "double")
 
+    def test_new_run_resets_route_blocks_and_reconnaissance(self) -> None:
+        for _ in range(MAX_ROUTE_FAILURES):
+            self.service.note_route_outcome(ROUTE_MEMORY, False)
+        self.service.start_new_run()
+        progress = self.service.progress_snapshot()
+        self.assertFalse(progress["inspected"] or progress["planned"])
+        self.assertEqual(progress["tried_routes"], ())
+        with self.assertRaisesRegex(ToolError, "还没看清"):
+            self.service.scan_value("int32", "50")
+        self.service.mark_inspected()
+        self.service.mark_planned()
+        self.assertTrue(self.service.scan_value("int32", "50").candidates)
+
+    def test_new_goal_keeps_modifier_but_clears_scan(self) -> None:
+        session = self.service.scan_value("int32", "50")
+        modifier = self.service.create_modifier(session.id, "gold", "金币")
+        self.assertEqual(self.service.start_new_goal(), 1)
+        self.assertEqual(self.service.list_modifiers()[0].id, modifier.id)
+
     async def test_new_run_clears_scans_and_modifiers(self) -> None:
         """检查开始新对局会清除旧扫描和修改器，并返回空。"""
         session = self.service.scan_value("int32", "50")
@@ -438,6 +458,12 @@ class ToolContainerTest(unittest.TestCase):
                 **args, location=second.location, new_value="75", expected_current="50",
             )
             self.assertEqual(preview.path, second.path / "slot.DB")
+            with self.assertRaisesRegex(ToolError, "确认"):
+                toolkit.service.apply_sqlite_change(
+                    **args, location=second.location, new_value="75", expected_current="50",
+                )
+            self.assertEqual(toolkit.service.read_sqlite_field(**args, location=second.location), 50)
+            self.enterContext(write_confirmation(lambda preview: True))
             result = toolkit.service.apply_sqlite_change(
                 **args, location=second.location, new_value="75", expected_current="50",
             )

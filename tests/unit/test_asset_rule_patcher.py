@@ -89,6 +89,33 @@ class AssetRulePatcherTest(unittest.TestCase):
         self.patcher.apply(self.game, make_patch())
         self.assertTrue(self.patcher.is_patched(self.game, "Data/assets.bundle"))
 
+    def test_restore_refuses_game_update(self) -> None:
+        self.patcher.apply(self.game, make_patch())
+        self.container.write_bytes(b"new game version")
+        with self.assertRaisesRegex(ValueError, "已更新"):
+            self.patcher.restore(self.game, make_patch().container)
+        self.assertEqual(self.container.read_bytes(), b"new game version")
+
+    def test_modified_backup_cannot_replace_game(self) -> None:
+        result = self.patcher.apply(self.game, make_patch())
+        patched = self.container.read_bytes()
+        Path(result.backup_path).write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "备份已发生变化"):
+            self.patcher.restore(self.game, make_patch().container)
+        self.assertEqual(self.container.read_bytes(), patched)
+
+    def test_restore_rechecks_before_replace(self) -> None:
+        self.patcher.apply(self.game, make_patch())
+        checks = []
+        def changed():
+            checks.append(True)
+            if len(checks) == 2:
+                self.container.write_bytes(b"changed")
+        patcher = AssetRulePatcher(FakeCodec(), ensure_closed=changed)
+        with self.assertRaisesRegex(ValueError, "还原期间"):
+            patcher.restore(self.game, make_patch().container)
+        self.assertEqual(self.container.read_bytes(), b"changed")
+
     def test_restore_brings_original_back(self) -> None:
         """检查还原后内容与原件一致，并返回空。"""
         original = self.container.read_bytes()

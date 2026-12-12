@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -158,6 +159,9 @@ class ModelSettingsDialog(QDialog):
         note_text.setObjectName("Muted")
         note_text.setWordWrap(True)
         note_layout.addWidget(note_text)
+        self.search_checkbox = QCheckBox("允许向必应或 DuckDuckGo 发送游戏资料搜索词")
+        self.search_checkbox.setChecked(bool(current and current.web_search_enabled))
+        note_layout.addWidget(self.search_checkbox)
         layout.addWidget(note)
 
         if manifest_reader is not None:
@@ -226,6 +230,7 @@ class ModelSettingsDialog(QDialog):
         output = self.output_combo.currentData()
         context = self.context_combo.currentData()
         return {
+            "web_search_enabled": self.search_checkbox.isChecked(),
             "thinking_enabled": bool(effort),
             "reasoning_effort": str(effort) if effort else "high",
             "max_output_tokens": int(output) if output is not None else 0,

@@ -48,7 +48,11 @@ class ModInstaller:
 
     def uninstall(self, package: GameModPackage, mods_directory: Path) -> bool:
         """卸载本工具安装的模组，返回是否真的删除了内容。"""
-        destination = (mods_directory.resolve() / package.folder).resolve()
+        package.validate()
+        root = mods_directory.resolve()
+        destination = (root / package.folder).resolve()
+        if destination.parent != root or destination != root / package.folder:
+            raise ValueError("模组目录不匹配，未删除")
         if not destination.is_dir():
             return False
         if not self._owned_by_us(destination, package.owner):

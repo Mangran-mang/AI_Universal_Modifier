@@ -1,6 +1,8 @@
 """把任务进度写入每个游戏一个 JSON 文件，供重启后接着做。"""
 
 import json
+import os
+import tempfile
 import re
 import threading
 from pathlib import Path
@@ -49,7 +51,15 @@ class JsonTaskStateRepository:
             return
         with _FILE_LOCK:
             try:
-                path.write_text(text, encoding="utf-8")
+                handle, name = tempfile.mkstemp(dir=path.parent)
+                try:
+                    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                        stream.write(text)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(name, path)
+                finally:
+                    Path(name).unlink(missing_ok=True)
             except OSError:
                 return
 

@@ -163,6 +163,19 @@ class SqliteServiceTest(unittest.TestCase):
             key_value="1",
         )
 
+    def test_backup_can_be_read_without_original_wal(self) -> None:
+        connection = sqlite3.connect(self.database)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("UPDATE player SET gold=125")
+            connection.commit()
+            result = self.service.apply_sqlite_change(self.binding, 500, 125)
+            self.assertTrue(result.success)
+            self.assertEqual(read_value(result.backup_path, "player", "gold", "rowid", "1"), 125)
+            self.assertEqual(self.service.read_sqlite_field(self.binding), 500)
+        finally:
+            connection.close()
+
     def test_reads_field_through_service(self) -> None:
         """检查服务能读到数据库字段值，并返回空。"""
         self.assertEqual(self.service.read_sqlite_field(self.binding), 100)

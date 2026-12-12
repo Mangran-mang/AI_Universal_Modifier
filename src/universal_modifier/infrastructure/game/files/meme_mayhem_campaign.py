@@ -29,13 +29,13 @@ STATE_DIR_NAME = ".aium-campaign"
 MAX_GOLD = 999_999
 
 
-def _check_closed(game: Path) -> None:
+def require_campaign_closed(game: Path) -> None:
     """要求游戏已经退出，运行中抛出值错误。"""
     executable = game / "Meme Mayhem.exe"
     for process in psutil.process_iter(["name", "exe"]):
         if (process.info["name"] or "").casefold() == executable.name.casefold():
             if not process.info["exe"] or Path(process.info["exe"]) == executable:
-                raise ValueError("请先保存并退出游戏，再应用普通对局金币设置。")
+                raise ValueError("请先保存并退出游戏，再修改游戏文件。")
 
 
 def _patcher(game: Path) -> AssetRulePatcher:
@@ -43,7 +43,7 @@ def _patcher(game: Path) -> AssetRulePatcher:
     return AssetRulePatcher(
         UnityPyCodec(),
         state_dir_name=STATE_DIR_NAME,
-        ensure_closed=lambda: _check_closed(game),
+        ensure_closed=lambda: require_campaign_closed(game),
     )
 
 
@@ -77,15 +77,15 @@ def set_campaign_gold(game: Path, amount: int | None) -> None:
     ):
         raise ValueError("请输入 0 至 999999 的整数")
     resolved = game.resolve()
-    _check_closed(resolved)
+    require_campaign_closed(resolved)
     _migrate_legacy_backup(resolved)
     patcher = _patcher(resolved)
     container = BUNDLE.as_posix()
 
     if amount is None:
-        if not patcher.is_patched(resolved, container):
-            return
-        patcher.restore(resolved, container)
+        result = patcher.restore(resolved, container, expected_digest=ORIGINAL_SHA256)
+        if not result.success:
+            raise ValueError(result.message)
         return
 
     patcher.apply(

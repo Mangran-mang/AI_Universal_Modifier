@@ -117,6 +117,17 @@ class FileModifierServiceTest(unittest.TestCase):
             value_type=ModifierValueType.INTEGER,
         )
 
+    def test_ini_backup_and_line_endings_are_byte_exact(self) -> None:
+        path = self.game_directory / "state.ini"
+        binding = FileFieldBinding(FileFormat.INI, path.name, ("A", "x"), ModifierValueType.INTEGER)
+        for newline in (b"\n", b"\r\n"):
+            with self.subTest(newline=newline):
+                data = newline.join((b"[A]", b"x=100", b"y=5", b""))
+                path.write_bytes(data)
+                result = self.service.apply(binding, 500, 100)
+                self.assertEqual(result.backup_path.read_bytes(), data)
+                self.assertEqual(path.read_bytes(), data.replace(b"100", b"500"))
+
     def test_read_current_returns_value(self) -> None:
         """检查能读到文件里的当前值，并返回空。"""
         self.assertEqual(self.service.read_current(self.binding), 100)

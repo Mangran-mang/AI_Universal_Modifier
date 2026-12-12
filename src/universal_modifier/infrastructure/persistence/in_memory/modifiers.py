@@ -28,6 +28,13 @@ class InMemoryModifierRepository:
             if modifier.workspace_id == workspace_id
         ]
 
+    def delete(self, workspace_id: str, modifier_id: str) -> bool:
+        item = self.get(modifier_id)
+        if item is None or item.workspace_id != workspace_id:
+            return False
+        del self._modifiers[modifier_id]
+        return True
+
     def reset_for_new_run(self, workspace_id: str) -> int:
         """清理新对局不再安全使用的运行地址，返回删除的临时修改器数。"""
         removed = 0

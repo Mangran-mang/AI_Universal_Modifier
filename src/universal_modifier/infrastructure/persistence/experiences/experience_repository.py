@@ -139,6 +139,10 @@ class JsonlExperienceRepository:
             "tags": list(record.tags),
             "evidence": record.evidence,
             "source": record.source,
+            "executable_sha256": record.executable_sha256,
+            "modifier_id": record.modifier_id,
+            "trial_key": record.trial_key,
+            "restart_checks": record.restart_checks,
             "created_at": record.created_at.isoformat(),
         }
 
@@ -160,6 +164,10 @@ class JsonlExperienceRepository:
             tags=tuple(str(item) for item in tags),
             evidence=str(data.get("evidence", "")),
             source=str(data.get("source", "agent")),
+            executable_sha256=str(data.get("executable_sha256") or ""),
+            modifier_id=str(data.get("modifier_id") or ""),
+            trial_key=str(data.get("trial_key") or ""),
+            restart_checks=max(0, min(2, int(data.get("restart_checks", 0)))),
             created_at=datetime.fromisoformat(str(data["created_at"])),
         )
 

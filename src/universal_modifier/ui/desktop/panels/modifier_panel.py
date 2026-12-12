@@ -5,6 +5,7 @@ import math
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -87,6 +88,10 @@ class ModifierPanel(QFrame):
     gold_mod_requested = Signal(int)
     campaign_gold_requested = Signal(object)
     effect_reported = Signal(bool)
+    modifier_selected = Signal(str)
+    rename_requested = Signal()
+    delete_requested = Signal()
+    backups_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """构建修改器的三种显示状态，初始化后返回空。"""
@@ -107,7 +112,32 @@ class ModifierPanel(QFrame):
         title.setObjectName("InspectorTitle")
         heading.addWidget(title)
         heading.addStretch(1)
+        backups = QPushButton("备份与恢复")
+        backups.setObjectName("SmallButton")
+        backups.clicked.connect(lambda: self.backups_requested.emit())
+        heading.addWidget(backups)
         outer_layout.addLayout(heading)
+
+        self.library = QFrame()
+        row = QHBoxLayout(self.library)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.selector = QComboBox()
+        self.selector.setAccessibleName("选择修改器")
+        self.selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.selector.activated.connect(lambda i: self.modifier_selected.emit(self.selector.itemData(i)))
+        row.addWidget(self.selector, 1)
+        more = QPushButton("管理")
+        more.setObjectName("SmallButton")
+        menu = QMenu(more)
+        self.rename_action = menu.addAction("重命名")
+        self.rename_action.triggered.connect(lambda: self.rename_requested.emit())
+        self.delete_action = menu.addAction("删除此修改器")
+        self.delete_action.triggered.connect(lambda: self.delete_requested.emit())
+        more.setMenu(menu)
+        row.addWidget(more)
+        self.library.hide()
+        outer_layout.addWidget(self.library)
+        self._drafts: dict[str, dict[str, str | bool]] = {}
         self.gold_mod_card = self._create_gold_mod_card()
         self.gold_mod_card.hide()
         outer_layout.addWidget(self.gold_mod_card)
@@ -367,9 +397,30 @@ class ModifierPanel(QFrame):
         if self.lock_button.isChecked():
             self.lock_button.setChecked(False)
 
+    def set_library(self, items: list[ModifierDefinition], selected: str) -> None:
+        """按 ID 选择条目，同名项仍能独立操作。"""
+        self.selector.clear()
+        for item in sorted(items, key=lambda x: x.created_at, reverse=True):
+            self.selector.addItem(item.name, item.id)
+            index = self.selector.count() - 1
+            self.selector.setItemData(index, item.persistence_text(), Qt.ItemDataRole.ToolTipRole)
+        self.selector.setCurrentIndex(self.selector.findData(selected))
+        self.library.setVisible(bool(items))
+
+    def remember_draft(self) -> None:
+        if self.current_definition is not None:
+            self._drafts[self.current_definition.id] = {
+                key: editor.isChecked() if isinstance(editor, QCheckBox) else editor.text()
+                for key, editor in self.editors.items()
+            }
+
+    def discard_drafts(self) -> None:
+        self._drafts.clear()
+
     def show_empty(self) -> None:
         """清空旧表单并切换到空状态，更新完成后返回空。"""
         self.clear_form()
+        self.set_library([], "")
         self.status_label.clear()
         self.persistence_badge.clear()
         self.persistence_badge.hide()
@@ -412,6 +463,7 @@ class ModifierPanel(QFrame):
             if widget is not None:
                 widget.hide()
                 widget.deleteLater()
+        self.unlock()
         self.editors.clear()
         self.field_buttons.clear()
         self.current_definition = None
@@ -457,7 +509,11 @@ class ModifierPanel(QFrame):
     def show_definition(self, definition: ModifierDefinition) -> None:
         """根据修改器定义动态生成表单，更新完成后返回空。"""
         self.clear_form()
+        self.modifier_name.setTextFormat(Qt.TextFormat.PlainText)
         self.modifier_name.setText(definition.name)
+        self.modifier_name.setVisible(self.library.isHidden())
+        self.selector.setToolTip(f"{definition.name} · {definition.persistence_text()}")
+        draft = self._drafts.get(definition.id, {})
         text = definition.persistence_text()
         if definition.last_error:
             text = f"{text} · 上次检查未成功"
@@ -481,6 +537,11 @@ class ModifierPanel(QFrame):
         )
         for field in definition.fields:
             editor = self._create_editor(field)
+            if field.key in draft:
+                if isinstance(editor, QCheckBox):
+                    editor.setChecked(bool(draft[field.key]))
+                else:
+                    editor.setText(str(draft[field.key]))
             self.editors[field.key] = editor
             self.form_layout.addWidget(self._create_field_row(field, editor))
         self.form_layout.addStretch(1)
@@ -571,6 +632,7 @@ class ModifierPanel(QFrame):
         )
         effect = self.current_definition.effect_status if self.current_definition is not None else None
         blocked = expired or effect is EffectStatus.INEFFECTIVE
+        self.library.setEnabled(not busy)
         self.apply_button.setEnabled(not busy and not blocked)
         self.apply_button.setText(
             "请重新制作"

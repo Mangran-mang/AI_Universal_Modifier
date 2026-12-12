@@ -1,6 +1,8 @@
 """任务进度持久化测试。"""
 
 import json
+from unittest.mock import patch
+from universal_modifier.domain.models.task_state import TurnContext
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,6 +41,30 @@ class TaskStateStoreTest(unittest.TestCase):
             self.assertEqual(loaded.tried_routes, ("save_file",))
             self.assertEqual(len(loaded.tool_trace), 1)
             self.assertEqual(loaded.tool_trace[0].status, "ambiguous")
+
+    def test_goal_survives_restart_without_confusing_current_and_target(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            store = JsonTaskStateRepository(Path(folder))
+            state = TaskState(workspace_id="demo").with_input("把金币改成 10000", TurnContext("single"))
+            store.save(state.with_input("现在是 420", TurnContext("single")))
+            restored = store.load("demo")
+            self.assertEqual(restored.subject, "金币")
+            self.assertEqual(restored.intent, "single")
+            self.assertEqual(restored.target_value, "10000")
+            self.assertEqual(restored.last_observation, "420")
+            changed = restored.with_input("帮我改血量", TurnContext("single"))
+            self.assertEqual(changed.subject, "血量")
+            self.assertFalse(changed.target_value or changed.last_observation)
+
+    def test_failed_replace_keeps_previous_task(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            store = JsonTaskStateRepository(Path(folder))
+            state = TaskState(workspace_id="demo")
+            store.save(state)
+            with patch("os.replace", side_effect=OSError("busy")):
+                store.save(state.next_turn())
+            self.assertEqual(store.load("demo").turns, 0)
+            self.assertEqual(len(list(Path(folder).iterdir())), 1)
 
     def test_corrupt_file_is_ignored(self) -> None:
         """检查损坏的 JSON 不会抛出异常，只当作没有记录。"""

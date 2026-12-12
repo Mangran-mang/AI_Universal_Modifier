@@ -1,5 +1,7 @@
 """LangChain Agent 会话历史和修改器输出测试。"""
 
+from dataclasses import replace
+from universal_modifier.domain.models.task_state import TurnContext
 import tempfile
 import unittest
 from pathlib import Path
@@ -308,6 +310,45 @@ class GameAgentSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(second_messages), 3)
         self.assertFalse(any(isinstance(item, ToolMessage) for item in second_messages))
         self.assertIs(fake_agent.configs[0]["callbacks"][0], callback)
+
+    def test_meter_reports_usage_and_duplicate_calls_without_guessing(self):
+        from universal_modifier.infrastructure.agent.runtime.turn_metrics import TurnMeter
+        meter = TurnMeter()
+        for i in range(2):
+            meter.on_tool_start({"name": "test"}, "same", run_id=i)
+            meter.on_tool_end("ok", run_id=i)
+        message = AIMessage(content="done", usage_metadata={
+            "input_tokens": 20, "output_tokens": 3, "total_tokens": 23,
+        })
+        stats = meter.snapshot([message, message])
+        self.assertEqual((stats.input_tokens, stats.output_tokens), (40, 6))
+        self.assertEqual((stats.tool_calls, stats.repeats), (2, 1))
+        self.assertIsNone(meter.snapshot([message, AIMessage(content="")]).input_tokens)
+
+    async def test_ui_context_does_not_pollute_retrieval_or_history(self) -> None:
+        service = FakeGameService()
+        queries = []
+        service.build_memory_context = lambda text: queries.append(text) or ""
+        agent = FakeAgent(service)
+        enabled = []
+        def build(settings, key, tools, context):
+            enabled.append(bool(tools))
+            self.assertIn("持久修改器", context)
+            return agent
+        toolkit = SimpleNamespace(tools=[SimpleNamespace(name="search_game_info")], service=service)
+        session = GameAgentSession(toolkit, agent_builder=build)
+        settings = ModelSettings.from_preset(MODEL_PRESETS[0])
+        turn = TurnContext("persistent", "金币记录")
+        await session.send("帮我改血量", settings, "test", turn_context=turn)
+        await session.send("现在是 420", replace(settings, web_search_enabled=True), "test", turn_context=turn)
+        self.assertEqual(enabled, [False, True])
+        self.assertEqual(queries, ["帮我改血量", "帮我改血量"])
+        self.assertEqual(agent.calls[1]["messages"][0].content, "帮我改血量")
+        self.assertEqual(session.task_state.last_observation, "420")
+        self.assertEqual(session.task_state.goal, "帮我改血量")
+        session.reset_dialogue()
+        self.assertFalse(session.task_state.goal or session.task_state.last_observation)
+        self.assertEqual(session.task_state.intent, "persistent")
 
     async def test_history_stays_bounded_when_no_new_modifier_is_created(self) -> None:
         service = FakeGameService()

@@ -34,6 +34,7 @@ class JsonDocument:
             raise ValueError("JSON 存档的顶层必须是对象或数组")
         self._data: Any = data
         self._indent = _detect_indent(text)
+        self._newline = "\r\n" if "\r\n" in text else "\n"
         self._trailing_newline = text.endswith("\n")
 
     def read(self, selector: tuple[str, ...]) -> ModifierScalar:
@@ -75,7 +76,8 @@ class JsonDocument:
     def render(self) -> str:
         """把修改后的内容渲染成文本，返回字符串。"""
         text = json.dumps(self._data, ensure_ascii=False, indent=self._indent)
-        return text + "\n" if self._trailing_newline else text
+        text = text.replace("\n", self._newline)
+        return text + self._newline if self._trailing_newline else text
 
     def _navigate(self, selector: tuple[str, ...]) -> Any:
         """按路径取到节点，路径不存在时抛出值错误。"""

@@ -2,12 +2,14 @@
 
 from dataclasses import dataclass, field, replace
 from collections import Counter
+from hashlib import file_digest
 import math
 import re
 from pathlib import Path
 from threading import Lock
 from typing import Mapping
 
+from universal_modifier.application.services.write_confirmation import WritePreview, require_confirmation
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
 )
@@ -71,6 +73,7 @@ from universal_modifier.domain.models.modifier import (
 from universal_modifier.domain.models.tool_outcome import ToolError, ToolStatus
 from universal_modifier.domain.models.user_preference import UserPreference
 from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.domain.models.write_manifest import WriteManifestEntry
 from universal_modifier.domain.ports.experience import ExperienceRepository
 from universal_modifier.domain.ports.failure import FailureMemoryRepository
 from universal_modifier.domain.ports.file_edit import FileChangePreview, FileChangeResult
@@ -137,6 +140,29 @@ CONTEXT_KEYWORD_MIN = 2
 CONTEXT_KEYWORD_MAX = 4
 # 经验步骤常自带「1. 」前缀，再补一层编号会变成「1. 1. 」。
 STEP_NUMBER_PATTERN = re.compile(r"^\d+[.、．)）]\s*")
+
+
+def _trial_key(definition: ModifierDefinition) -> str:
+    """同一字段与类型的试用归为一组，游戏和版本另行隔离。"""
+    return json.dumps(
+        [sorted(field.label.casefold() for field in definition.fields),
+         sorted(binding.memory_type.value for binding in definition.bindings)],
+        ensure_ascii=False,
+    )
+
+
+def _file_version(path: Path) -> tuple:
+    if path.resolve() != path:
+        raise ValueError("文件位置已改变，请重新检查路径")
+    if not path.exists():
+        return ()
+    if path.is_dir():
+        return tuple(sorted(
+            (str(child.relative_to(path)), child.stat().st_mtime_ns, child.stat().st_size)
+            for child in path.rglob("*")
+        ))
+    with path.open("rb") as stream:
+        return (file_digest(stream, "sha256").digest(),)
 
 
 def _extract_context_keywords(text: str) -> list[str]:
@@ -705,6 +731,23 @@ class GameToolService:
         """读取当前游戏已有修改器，并返回修改器列表。"""
         return self._modifiers.list_for_workspace(self.workspace.id)
 
+    def rename_modifier(self, modifier_id: str, name: str) -> ModifierDefinition:
+        name = name.strip()
+        if not name or len(name) > 60 or not name.isprintable():
+            raise ValueError("名称需为 1 到 60 个可显示字符")
+        item = self._modifiers.get(modifier_id)
+        if item is None or item.workspace_id != self.workspace.id:
+            raise ValueError("找不到本游戏的修改器")
+        updated = replace(item, name=name)
+        self._modifiers.save(updated)
+        return updated
+
+    def delete_modifier(self, modifier_id: str) -> None:
+        with self._effect_lock:
+            if not self._modifiers.delete(self.workspace.id, modifier_id):
+                raise ValueError("找不到本游戏的修改器")
+            self._effect_checks.pop(modifier_id, None)
+
     def progress_snapshot(self) -> dict[str, object]:
         """汇总本会话已经确定的进度事实，返回可供任务状态记录的字段。"""
         plan = self._route_plan
@@ -762,11 +805,23 @@ class GameToolService:
             )
         return session
 
+    def start_new_goal(self) -> int:
+        """清除上一目标的临时状态，保留同一局的修改器。"""
+        self._inspected = self._planned = False
+        self._route_failures.clear()
+        self._alternate_baselines.clear()
+        self._route_plan = None
+        self._profile = None
+        self._support_report = None
+        if self._files is not None:
+            self._files.register_save_roots({})
+        return self._scan_sessions.clear_for_workspace(self.workspace.id)
+
     def start_new_run(self) -> tuple[int, int]:
-        """清除上一局的临时数据并保留可验证规则，返回扫描和临时修改器数量。"""
+        """新局额外清理上一局的试用状态和临时修改器。"""
         with self._effect_lock:
             self._effect_checks.clear()
-        cleared_scans = self._scan_sessions.clear_for_workspace(self.workspace.id)
+        cleared_scans = self.start_new_goal()
         cleared_modifiers = self._modifiers.reset_for_new_run(self.workspace.id)
         return cleared_scans, cleared_modifiers
 
@@ -884,12 +939,17 @@ class GameToolService:
                 "缺少文件中的当前值，无法确认这确实是同一个字段",
                 "请让玩家说出这个数值现在的值，再提交修改",
             )
-        return self._require_files().apply(
-            binding,
-            self._parse_scalar(new_value, binding.value_type),
-            self._parse_scalar(expected_current, binding.value_type),
-            WriteChannel.AI_TOOL,
+        files = self._require_files()
+        value = self._parse_scalar(new_value, binding.value_type)
+        expected = self._parse_scalar(expected_current, binding.value_type)
+        preview = files.preview(binding, value, expected)
+        self._approve_change(
+            "修改存档或配置", preview.path,
+            f"{'.'.join(preview.selector)}  {preview.old_value!r} → {value!r}\n\n{preview.diff_text}",
         )
+        if files.resolve_path(binding) != preview.path:
+            raise ValueError("存档路径发生变化，已取消写入")
+        return files.apply(binding, value, preview.old_value, WriteChannel.AI_TOOL)
 
     def inspect_sqlite(
         self,
@@ -982,12 +1042,15 @@ class GameToolService:
                 "缺少数据库里的当前值，无法确认改的是同一行同一个字段",
                 "请先让玩家确认这个数值现在是多少，再提交修改",
             )
-        return self._require_files().apply_sqlite_change(
-            binding,
-            self._parse_scalar(new_value, binding.value_type),
-            self._parse_scalar(expected_current, binding.value_type),
-            WriteChannel.AI_TOOL,
-        )
+        files = self._require_files()
+        value = self._parse_scalar(new_value, binding.value_type)
+        expected = self._parse_scalar(expected_current, binding.value_type)
+        preview = files.preview_sqlite_change(binding, value, expected)
+        wal = preview.path.with_name(preview.path.name + "-wal")
+        self._approve_change("修改 SQLite 存档", preview.path, preview.diff_text, wal)
+        if files.resolve_target(binding.relative_path, binding.root) != preview.path:
+            raise ValueError("数据库路径发生变化，已取消写入")
+        return files.apply_sqlite_change(binding, value, preview.old_value, WriteChannel.AI_TOOL)
 
     def _sqlite_binding(
         self,
@@ -1102,6 +1165,10 @@ class GameToolService:
                 "请按 read_asset_text 读到的原文填写替换片段",
             ) from None
         self._require_route(ROUTE_ASSET)
+        self._approve_change(
+            "替换资源规则", self._asset_path(container, ROOT_INSTALL),
+            f"基于原始备份重新生成资源包，之前对该包的改动会被替换。\n{entry}\n- {find}\n+ {replace}",
+        )
         patcher = AssetRulePatcher(UnityPyCodec(), ensure_closed=self._require_game_closed)
         try:
             result = patcher.apply(self.workspace.directory, patch)
@@ -1118,6 +1185,10 @@ class GameToolService:
     def restore_asset_rule(self, container: str) -> AssetPatchResult:
         """把资源容器还原成修改前的原始版本，返回还原结果。"""
         patcher = AssetRulePatcher(UnityPyCodec(), ensure_closed=self._require_game_closed)
+        self._approve_change(
+            "还原资源包", self._asset_path(container, ROOT_INSTALL),
+            "将当前资源包替换成首次修改前的备份，清除对该资源包的修改。",
+        )
         try:
             return patcher.restore(self.workspace.directory, container)
         except ValueError as error:
@@ -1165,6 +1236,8 @@ class GameToolService:
                 "模组文件路径必须都在模组目录内",
             ) from None
         target = self._asset_path(mods_directory, location)
+        detail = "\n\n".join(f"{name}\n{content}" for name, content in files)
+        self._approve_change("安装或更新模组", target / folder, detail)
         try:
             return ModInstaller().install(package, target)
         except (ValueError, OSError) as error:
@@ -1189,6 +1262,10 @@ class GameToolService:
             files=(("placeholder.txt", ""),),
         )
         target = self._asset_path(mods_directory, location)
+        package.validate()
+        self._approve_change(
+            "卸载模组", target / folder, "将删除整个模组目录及其内容，此操作无法撤销。",
+        )
         try:
             return ModInstaller().uninstall(package, target)
         except (ValueError, OSError) as error:
@@ -1198,16 +1275,27 @@ class GameToolService:
                 "这个目录不属于本工具，不要手动删除别人的模组",
             ) from None
 
+    def _approve_change(self, action: str, path: Path, detail: str, *related: Path) -> None:
+        """展示本次实际参数，等待确认期间游戏或文件发生变化则中止。"""
+        self._require_game_closed()
+        before = [_file_version(item) for item in (path, *related)]
+        require_confirmation(WritePreview(self.workspace.name, action, path, detail))
+        self._require_game_closed()
+        if [_file_version(item) for item in (path, *related)] != before:
+            raise ToolError(ToolStatus.STALE_CONTEXT, "确认期间文件发生变化，请重新预览")
+
     def _require_game_closed(self) -> None:
         """要求游戏不在运行，运行中抛出带下一步的错误。"""
+        if self._runtime is None:
+            raise ToolError(ToolStatus.STALE_CONTEXT, "无法检查游戏是否退出，已停止写入")
         try:
             status = self._runtime.inspect(self.workspace)
-        except (OSError, RuntimeError, ValueError):
-            return
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ToolError(ToolStatus.STALE_CONTEXT, "无法检查游戏是否退出，已停止写入") from error
         if status.running:
             raise ToolError(
                 ToolStatus.STALE_CONTEXT,
-                "游戏正在运行，改资源或装模组前必须先退出游戏",
+                "游戏正在运行，写入游戏文件前必须先退出游戏",
                 "请让玩家保存并完全退出游戏，改完再启动",
             )
 
@@ -1265,6 +1353,13 @@ class GameToolService:
                 "请使用游戏目录内的相对路径",
             )
         return target
+
+    def restore_file_backup(self, entry: WriteManifestEntry) -> Path:
+        """桌面恢复入口，不注册为 AI 工具。"""
+        self._require_game_closed()
+        if not Path(entry.target_path).is_relative_to(self.workspace.directory.resolve()):
+            self.game_profile()
+        return self._require_files().restore_backup(entry, self._require_game_closed)
 
     def _require_files(self) -> FileModifierService:
         """要求文件后端可用，返回服务，未配置时抛出异常。"""
@@ -1459,6 +1554,7 @@ class GameToolService:
                     attempted=("筛选到唯一候选后试用，并由玩家验证实际操作",),
                     executable_sha256=status.executable_sha256,
                     source="user_confirmed",
+                    trial_key=_trial_key(definition),
                 ))
             except (OSError, RuntimeError, ValueError):
                 message += "，失败经验保存失败"
@@ -1618,6 +1714,7 @@ class GameToolService:
             game_key="*" if general else self._game_key(),
             game_name="通用方法" if general else self.workspace.name,
             task=normalized_task,
+            executable_sha256="" if general else self._current_digest(),
             method_kind=kind,
             scope=method_scope,
             steps=step_items,
@@ -1638,9 +1735,51 @@ class GameToolService:
             game_key=self._game_key(),
             query=query,
             include_general=include_general,
-            limit=limit,
+            limit=50,
         )
-        return [item for item in records if "写入用户数值后逐个读回验证" not in item.steps]
+        if not records:
+            return []
+        digest = self._current_digest()
+        records = [
+            item for item in records
+            if "写入用户数值后逐个读回验证" not in item.steps
+            and (not item.executable_sha256 or not digest or item.executable_sha256.casefold() == digest)
+        ]
+        trials = [item for item in records if item.trial_key and item.source == "user_confirmed"]
+        if trials:
+            successes = Counter((item.executable_sha256, item.trial_key) for item in trials)
+            failures = Counter(
+                (item.executable_sha256, item.trial_key)
+                for item in self._failures.search(self._game_key(), "", 20)
+                if item.source == "user_confirmed" and item.trial_key
+            ) if self._failures else Counter()
+            modifiers = {item.id: item.validation_runs for item in self.list_modifiers()}
+            records = [
+                replace(
+                    item,
+                    recent_successes=successes[item.executable_sha256, item.trial_key],
+                    recent_failures=failures[item.executable_sha256, item.trial_key],
+                    restart_checks=min(2, max(item.restart_checks, modifiers.get(item.modifier_id, 0))),
+                ) if item.trial_key else item
+                for item in records
+            ]
+        records.sort(key=lambda item: (
+            item.recent_failures < max(2, item.recent_successes),
+            item.scope is MethodScope.GAME,
+            bool(digest and item.executable_sha256),
+            item.source in ("user_confirmed", "verified"),
+            item.restart_checks,
+            item.created_at.timestamp(),
+        ), reverse=True)
+        return records[:max(1, min(50, limit))]
+
+    def _current_digest(self) -> str:
+        if self._identity is not None:
+            try:
+                return self._identity.inspect(self.workspace).executable_sha256.casefold()
+            except (OSError, RuntimeError, ValueError):
+                return ""
+        return self._profile.executable_sha256.casefold() if self._profile else ""
 
     def remember_preference(self, text: str) -> UserPreference:
         """保存一条用户长期偏好，返回保存后的记录。"""
@@ -1720,7 +1859,7 @@ class GameToolService:
         lines = ["### 相关成功经验"]
         for record in records:
             scope = "通用" if record.scope is MethodScope.GENERAL else record.game_name
-            lines.append(f"- [{scope}] {record.task}")
+            lines.append(f"- [{scope} · {record.verification_label}] {record.task}")
             lines.append(
                 f"  为什么有效：{record.why_success[:MEMORY_CONTEXT_REASON_CHARS]}"
             )
@@ -1819,7 +1958,12 @@ class GameToolService:
                 engine = self._identity.inspect(self.workspace).engine
             except (OSError, RuntimeError, ValueError):
                 engine = ""
-        return self._failures.search(self._game_key(), engine, limit)
+        digest = self._current_digest()
+        return [
+            item for item in self._failures.search(self._game_key(), engine, limit)
+            if item.game_key != self._game_key() or not digest or not item.executable_sha256
+            or item.executable_sha256.casefold() == digest
+        ]
 
     def _game_key(self) -> str:
         """生成按游戏目录区分的稳定经验键，返回字符串。"""
@@ -1850,6 +1994,10 @@ class GameToolService:
             why_success="筛选到单个候选，写入后由玩家确认游戏内实际生效",
             tags=("内存扫描", memory_types),
             evidence="玩家从修改器面板确认游戏内效果",
+            modifier_id=definition.id,
+            trial_key=_trial_key(definition),
+            executable_sha256=definition.executable_sha256,
+            restart_checks=min(2, definition.validation_runs),
             source="user_confirmed",
         )
         self._experiences.save(record)

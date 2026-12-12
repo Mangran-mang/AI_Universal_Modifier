@@ -104,7 +104,7 @@ def main() -> int:
         build_game_agent_session,
         session_archive=session_archive,
         modifier_service_factory=build_modifier_service,
-        write_manifest_reader=lambda: write_audit.read_recent(200),
+        write_manifest_reader=lambda: write_audit.read_recent(500, files_only=True),
         data_directory_text=str(data_root),
     )
     window.show()

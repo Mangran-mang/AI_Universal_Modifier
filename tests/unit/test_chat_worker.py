@@ -1,6 +1,10 @@
 """聊天工作线程流式缓冲的单元测试。"""
 
 import threading
+import time
+from pathlib import Path
+from universal_modifier.domain.models.task_state import TurnContext
+from universal_modifier.application.services.write_confirmation import WritePreview
 import unittest
 from concurrent.futures import Future
 
@@ -98,6 +102,25 @@ class AgentChatWorkerBufferTest(unittest.TestCase):
 
 class AgentChatWorkerCancelTest(unittest.TestCase):
     """验证停止请求不会把半截结果当成完成。"""
+
+    def test_cancel_stops_pending_write_confirmation(self) -> None:
+        worker = AgentChatWorker(None, "", None, "", None, turn_context=TurnContext("persistent"))
+        results = []
+        preview = WritePreview("demo", "test", Path("save.ini"), "100 → 200")
+        thread = threading.Thread(target=lambda: results.append(worker._request_write(preview)))
+        thread.start()
+        self.addCleanup(worker.cancel)
+        deadline = time.monotonic() + 2
+        request = worker.next_write_prompt()
+        while request is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+            request = worker.next_write_prompt()
+        self.assertIsNotNone(request)
+        worker.cancel()
+        request[1].set_result(True)
+        thread.join(timeout=2)
+        self.assertEqual(results, [False])
+        self.assertFalse(worker._request_write(preview))
 
     def test_cancel_marks_turn_as_cancelled(self) -> None:
         """检查取消后发出取消信号而不是完成信号。"""

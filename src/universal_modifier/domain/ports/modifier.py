@@ -32,6 +32,10 @@ class ModifierRepository(Protocol):
         """查询工作区下的修改器，并返回修改器列表。"""
         ...
 
+    def delete(self, workspace_id: str, modifier_id: str) -> bool:
+        """只删除当前工作区的一项定义，返回是否存在。"""
+        ...
+
     def reset_for_new_run(self, workspace_id: str) -> int:
         """删除临时修改器并清空持久修改器运行地址，返回删除数量。"""
         ...

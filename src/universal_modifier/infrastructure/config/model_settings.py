@@ -66,6 +66,7 @@ class ModelSettings:
     reasoning_effort: str = "high"
     max_output_tokens: int = 0
     context_messages: int = DEFAULT_CONTEXT_MESSAGES
+    web_search_enabled: bool = False
 
     @classmethod
     def from_preset(cls, preset: ModelPreset) -> "ModelSettings":
@@ -183,6 +184,7 @@ class ModelSettingsStore:
         """读取生成参数，缺字段时回退默认值，返回关键字字典。"""
         enabled = data.get("thinking_enabled", True)
         return {
+            "web_search_enabled": data.get("web_search_enabled") is True,
             "thinking_enabled": enabled if isinstance(enabled, bool) else True,
             "reasoning_effort": normalize_reasoning_effort(data.get("reasoning_effort")),
             "max_output_tokens": normalize_bounded_int(

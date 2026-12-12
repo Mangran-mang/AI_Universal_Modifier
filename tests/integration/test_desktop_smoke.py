@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import time
 import tempfile
 import unittest
 from dataclasses import replace
@@ -97,6 +98,9 @@ class FakeAgentSession:
         self.new_run_called = True
         return 2, 1
 
+    def reset_dialogue(self) -> None:
+        self.restore_visible_history(())
+
     def restore_visible_history(self, messages) -> None:
         """记录从界面恢复的历史消息，完成后返回空。"""
         self.restored_messages = list(messages)
@@ -107,6 +111,7 @@ class FakeAgentSession:
         settings,
         api_key: str,
         on_token=None,
+        turn_context=None,
     ) -> AgentTurnResult:
         """返回固定流式回复和修改器，避免测试发起网络请求。"""
         if on_token is not None:
@@ -246,6 +251,159 @@ class DesktopSmokeTest(unittest.TestCase):
         self.assertTrue(window.pack_button.isEnabled())
         window.close()
 
+    def test_backup_dialog_confirms_then_restores_and_refreshes(self) -> None:
+        from universal_modifier.bootstrap.tool_container import build_modifier_service
+        from universal_modifier.application.services.write_confirmation import write_confirmation
+        from universal_modifier.infrastructure.persistence.audit.jsonl_write_audit import JsonlWriteAuditLog
+        from universal_modifier.ui.desktop.dialogs.backup_dialog import BackupDialog
+        root = Path(self.temporary_directory.name)
+        game = root / "game"
+        game.mkdir()
+        workspace = self.service.select_directory(game)
+        data = root / "data"
+        service = build_modifier_service(workspace, data)
+        save = game / "state.ini"
+        save.write_bytes(b"coins=30\n")
+        with write_confirmation(lambda preview: True):
+            service.apply_file_change(save.name, "ini", "coins", "40", "30")
+        log = JsonlWriteAuditLog(data / "日志" / "写入审计.jsonl")
+        dialog = BackupDialog(workspace, log.read_recent, service.restore_file_backup)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.history.count(), 1)
+        with patch("universal_modifier.ui.desktop.dialogs.backup_dialog.confirm_write", return_value=False) as ask:
+            dialog.restore_button.click()
+            self.assertEqual(save.read_bytes(), b"coins=40\n")
+            ask.return_value = True
+            dialog.restore_button.click()
+            self.assertFalse(dialog.restore_button.isEnabled())
+            deadline = time.monotonic() + 5
+            while dialog._future is not None and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+        self.assertIn("已恢复并校验", dialog.status.text())
+        self.assertEqual(dialog.history.count(), 2)
+        self.assertEqual(save.read_bytes(), b"coins=30\n")
+
+    def test_modifier_library_select_rename_delete_and_reopen(self) -> None:
+        from universal_modifier.bootstrap.tool_container import build_modifier_service
+        from PySide6.QtWidgets import QMessageBox
+        root = Path(self.temporary_directory.name)
+        game = root / "game"
+        game.mkdir()
+        workspace = self.service.select_directory(game)
+        factory = lambda ws: build_modifier_service(ws, root / "data")
+        service = factory(workspace)
+        first = FakePersistentModifierService(workspace).modifier
+        second = replace(first, id="second", name="另一项")
+        for item in (first, second):
+            service._modifiers.save(item)
+        window = MainWindow(self.store, self.service, self.settings, self.api_keys,
+                            build_experience_pack_service, fake_agent_factory,
+                            modifier_service_factory=factory)
+        self.addCleanup(window.close)
+        window.activate_workspace(workspace)
+        panel = window.modifier_panel
+        self.assertEqual(panel.selector.count(), 2)
+        panel.editors["gold"].setText("333")
+        panel.selector.activated.emit(panel.selector.findData(second.id))
+        self.assertEqual(panel.current_definition.id, second.id)
+        self.assertEqual(panel.editors["gold"].text(), "")
+        with patch("universal_modifier.ui.desktop.main_window.QInputDialog.getText", return_value=("改名", True)):
+            panel.rename_action.trigger()
+        self.assertEqual(panel.selector.currentText(), "改名")
+        panel.selector.activated.emit(panel.selector.findData(first.id))
+        self.assertEqual(panel.editors["gold"].text(), "333")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            panel.delete_action.trigger()
+        self.assertEqual(panel.selector.count(), 2)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            panel.delete_action.trigger()
+        self.assertEqual(panel.selector.count(), 1)
+        self.assertEqual(panel.current_definition.id, second.id)
+        reopened = factory(replace(workspace, name="新的会话名"))
+        self.assertEqual([i.name for i in reopened.list_modifiers()], ["改名"])
+
+    def test_switching_workspaces_releases_lock(self) -> None:
+        root = Path(self.temporary_directory.name)
+        (root / "other").mkdir()
+        window = MainWindow(self.store, self.service, self.settings, self.api_keys,
+                            build_experience_pack_service, fake_agent_factory)
+        self.addCleanup(window.close)
+        first = self.service.select_directory(root)
+        window.activate_workspace(first)
+        window.handle_user_message("修改金币")
+        self.wait_for_agent(window)
+        panel = window.modifier_panel
+        panel.show_definition(replace(panel.current_definition, effect_status=EffectStatus.CONFIRMED))
+        panel.lock_button.click()
+        self.assertTrue(window._lock_timer.isActive())
+        window.activate_workspace(self.service.select_directory(root / "other"))
+        window.activate_workspace(first)
+        self.assertFalse(panel.is_locked)
+        self.assertFalse(window._lock_timer.isActive())
+
+    def test_confirmation_dialog_requires_deliberate_acceptance(self) -> None:
+        from PySide6.QtCore import QTimer, Qt
+        from universal_modifier.application.services.write_confirmation import WritePreview
+        from universal_modifier.ui.desktop.dialogs.write_confirmation_dialog import confirm_write
+
+        parent = QDialog()
+        self.addCleanup(parent.close)
+        preview = WritePreview("Test", "修改存档", Path("test.ini"), "100 → 200")
+        for key in (Qt.Key.Key_Escape, Qt.Key.Key_Return):
+            QTimer.singleShot(0, lambda: QTest.keyClick(self.app.activeModalWidget(), key))
+            self.assertFalse(confirm_write(parent, preview))
+        QTimer.singleShot(0, lambda: self.app.activeModalWidget().accept())
+        self.assertTrue(confirm_write(parent, preview))
+
+    def test_desktop_write_approval_round_trip(self) -> None:
+        from universal_modifier.bootstrap.tool_container import build_game_toolkit
+        from universal_modifier.infrastructure.agent.runtime.game_agent import GameAgentSession
+        from langchain_core.messages import AIMessage
+
+        root = Path(self.temporary_directory.name)
+        game = root / "game"
+        game.mkdir()
+        save = game / "test.ini"
+        workspace = self.service.select_directory(game)
+        toolkit = build_game_toolkit(workspace, root / "test-data")
+        change = next(tool for tool in toolkit.tools if tool.name == "apply_file_change")
+        replies = []
+
+        class OfflineAgent:
+            async def ainvoke(self, payload, config):
+                result = await change.ainvoke(dict(
+                    relative_path="test.ini", file_format="ini", selector="gold",
+                    expected_current="100", new_value="200",
+                ))
+                replies.append(result)
+                return {"messages": [AIMessage(content=result)]}
+
+        session = GameAgentSession(toolkit, agent_builder=lambda *args: OfflineAgent())
+        window = MainWindow(self.store, self.service, self.settings, self.api_keys,
+                            build_experience_pack_service, lambda _: session)
+        self.addCleanup(window.close)
+        window.activate_workspace(workspace)
+        for mode, approve in (("single", True), ("persistent", False), ("persistent", True)):
+            save.write_bytes(b"gold=100\n")
+            window.current_session.modification_intent = mode
+            with patch("universal_modifier.ui.desktop.main_window.confirm_write", return_value=approve) as prompt:
+                window.handle_user_message("把金币改成 200")
+                deadline = time.monotonic() + 5
+                while window._agent_worker is not None and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.assertIsNone(window._agent_worker, (mode, approve, replies, prompt.call_count))
+                self.assertIn("金币 → 200", window.chat_panel.game_tip.text())
+                self.assertEqual(prompt.call_count, int(mode == "persistent"))
+                if prompt.called:
+                    preview = prompt.call_args.args[1]
+                    self.assertEqual(preview.path, save)
+                    self.assertIn("100 → 200", preview.detail)
+                applied = approve and mode == "persistent"
+                self.assertEqual(save.read_bytes(), b"gold=200\n" if applied else b"gold=100\n")
+                self.assertEqual(replies[-1].startswith("状态：ok"), applied)
+
     def test_scan_resume_hint_reaches_agent_history(self) -> None:
         """检查恢复扫描的提示会进入页面存档和 Agent 历史，而不只是显示在界面。"""
 
@@ -327,7 +485,13 @@ class DesktopSmokeTest(unittest.TestCase):
         def install_for_test(directory, amount):
             return install_gold_mod(directory, amount, mods_directory=mods)
 
-        with patch("universal_modifier.ui.desktop.main_window.install_gold_mod", install_for_test):
+        with (
+            patch("universal_modifier.ui.desktop.main_window.install_gold_mod", install_for_test),
+            patch("universal_modifier.ui.desktop.main_window.confirm_write", return_value=False) as confirm,
+        ):
+            panel.gold_mod_action.trigger()
+            self.assertFalse(trigger.exists())
+            confirm.return_value = True
             panel.gold_mod_amount.setValue(6789)
             panel.gold_mod_action.trigger()
             self.assertIn("local gold_target = 6789", trigger.read_text(encoding="utf-8"))
@@ -466,7 +630,6 @@ class DesktopSmokeTest(unittest.TestCase):
         second_window.chat_panel.send_current_message()
         self.wait_for_agent(second_window)
         session = second_window._agent_sessions[workspace.id]
-        # 现在输入里会带一行本次意图说明，这里只核对玩家原话仍在
         self.assertEqual(len(session.restored_messages), 2)
         self.assertEqual(session.restored_messages[0], ("我想修改金币", True))
         self.assertIn("我想修改金币", session.restored_messages[1][0])
@@ -509,6 +672,7 @@ class DesktopSmokeTest(unittest.TestCase):
         self.assertIsNotNone(body)
         self.assertIn("0 秒", body.toPlainText())
         self.assertTrue(panel.thinking_timer.isActive())
+        panel.append_stream("后台已收到的片段")
         QTest.qWait(1200)
         self.assertIn("1 秒", body.toPlainText())
         panel.finish_stream("已经完成")

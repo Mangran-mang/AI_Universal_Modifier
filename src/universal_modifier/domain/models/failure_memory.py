@@ -47,6 +47,7 @@ class FailureRecord:
     source: str = "agent"
     id: str = field(default_factory=new_id)
     created_at: datetime = field(default_factory=utc_now)
+    trial_key: str = ""
 
     @property
     def cause_label(self) -> str:

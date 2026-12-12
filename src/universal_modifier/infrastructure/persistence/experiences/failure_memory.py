@@ -24,7 +24,7 @@ class JsonlFailureMemoryRepository:
     def save(self, record: FailureRecord) -> None:
         """追加一条失败记录，重复内容会被跳过。"""
         with _FILE_LOCK:
-            if self._is_duplicate(record):
+            if not record.trial_key and self._is_duplicate(record):
                 return
             self._rotate_if_needed()
             try:
@@ -107,6 +107,7 @@ class JsonlFailureMemoryRepository:
             "support_verdict": record.support_verdict,
             "executable_sha256": record.executable_sha256,
             "source": record.source,
+            "trial_key": record.trial_key,
             "created_at": record.created_at.isoformat(),
         }
 
@@ -126,5 +127,6 @@ class JsonlFailureMemoryRepository:
             support_verdict=str(data.get("support_verdict", "")),
             executable_sha256=str(data.get("executable_sha256", "")),
             source=str(data.get("source", "agent")),
+            trial_key=str(data.get("trial_key") or ""),
             created_at=datetime.fromisoformat(str(data["created_at"])),
         )

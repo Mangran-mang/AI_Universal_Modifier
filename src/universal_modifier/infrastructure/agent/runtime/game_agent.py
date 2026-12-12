@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from langchain.agents import create_agent
@@ -23,9 +23,11 @@ from universal_modifier.domain.models.task_state import (
     MAX_TRACE_SUMMARY_CHARS,
     TaskState,
     ToolTraceEntry,
+    TurnContext,
 )
 from universal_modifier.domain.ports.task_state import TaskStateStore
 from universal_modifier.bootstrap.tool_container import GameToolkit
+from universal_modifier.infrastructure.agent.runtime.turn_metrics import TurnMeter, TurnMetrics
 
 # 各家模型把推理内容放在不同字段里，统一在这里识别。
 REASONING_KEYS = ("reasoning_content", "reasoning", "thinking")
@@ -34,6 +36,12 @@ TOOL_STATUS_PREFIX = "状态："
 TOOL_SUMMARY_PREFIX = "摘要："
 SENTENCE_PATTERN = re.compile(r"(?<=[。！？!?\n])")
 
+
+
+def _continues_goal(text: str) -> bool:
+    return text in ("继续", "接着上次继续") or bool(
+        re.fullmatch(r"(?:(?:现在|当前|剩下|还剩)(?:是|为|有)?\s*)?[+-]?\d+(?:\.\d+)?[。！]?", text)
+    )
 
 
 def _is_reasoning_chunk(chunk: Any) -> bool:
@@ -87,7 +95,7 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 15.3 走资源路线时：先用 inspect_asset_container 和 read_asset_text 找到承载数值的脚本或数据表，从中挑一段只出现一次的原文，再用 apply_asset_rule 替换。前提是玩家已保存并退出游戏。改完让玩家启动游戏、新开一局用真实玩法验证；玩家想撤销或游戏异常时用 restore_asset_rule 还原。改的如果是“开局值”或静态规则，要明确告诉玩家它不影响当前对局余额。
 15.4 游戏带官方模组接口时，按官方文档写模组文件，用 install_game_mod 装进模组目录，并告诉玩家在游戏里选择模组模式。只卸载本工具装的模组，不碰别人的。很多游戏的模组目录不在安装目录里（例如放在 AppData 的用户数据下），这时按 inspect_game 报告的位置传 location，不要假设一定在安装目录。
 15.5 玩家要的效果是"每一局都能用"时，不要用内存路线承诺：内存地址每局都会变。优先考虑官方模组（每局加载时生效）或存档路线，并把生效时机说清楚。
-15.6 玩家消息开头会注明本次意图："做成持久修改器"或"只改这一次"。必须尊重这个选择：持久时优先走能生成稳定规则的路线（存档、资源、官方模组、指针链），并在结束前如实说明到底是否持久；只改一次时用最快的方式改当场数值，不要让玩家为跨重启而折腾。如果实际只能做到单次，而玩家要的是持久，要明确说清差距并给出替代方案。
+15.6 界面会注明本次意图："做成持久修改器"或"只改这一次"。必须尊重这个选择：持久时优先走能生成稳定规则的路线（存档、资源、官方模组、指针链），并在结束前如实说明到底是否持久；只改一次时禁止持久写入。持久改动由程序弹窗逐项确认，玩家拒绝后立即停止本轮，不要再次申请。如果实际只能做到单次，而玩家要的是持久，要明确说清差距并给出替代方案。
 16. 存档是 .db 或 .sqlite 文件时，先用 inspect_sqlite 看表结构和可改字段。如果结论是只有二进制字段，直接告诉玩家通用工具改不了，不要尝试。确实有普通数值字段时，按 read_sqlite_field → preview_sqlite_change → apply_sqlite_change 顺序执行，key_column 一般填 rowid，key_value 用真实读到的键值，不能编。
 17. 玩家说“接着上次继续”、对话提示上次的扫描还留着，或你上一轮让玩家改变数值而他已提供新值时，调用 resume_last_scan 获取当前有效的扫描会话。已有新值就用它继续筛选，否则先询问新值。只有确认没有可继续的扫描时才考虑新扫描。
 18. 玩家只能“照常玩，然后告诉我现在是多少”。任何情况下都不要要求玩家把游戏里的数值调整成某个特定数字，也不要一次问多个数值。每轮只需要一个信息：现在显示的是多少。
@@ -103,6 +111,7 @@ class AgentTurnResult:
 
     reply: str
     modifier: ModifierDefinition | None = None
+    metrics: TurnMetrics | None = None
 
 
 def chat_model_options(settings: ModelSettings, api_key: str) -> dict[str, Any]:
@@ -121,6 +130,8 @@ def chat_model_options(settings: ModelSettings, api_key: str) -> dict[str, Any]:
     if settings.max_output_tokens > 0:
         options["max_tokens"] = settings.max_output_tokens
     if settings.preset_id.startswith("deepseek"):
+        if settings.base_url.rstrip("/") == "https://api.deepseek.com":
+            options["stream_usage"] = True
         extra_body: dict[str, Any] = {
             "thinking": {"type": "enabled" if settings.thinking_enabled else "disabled"}
         }
@@ -245,12 +256,32 @@ class GameAgentSession:
             self._task_state = self._load_task_state()
         return self._task_state
 
-    def start_new_run(self) -> tuple[int, int]:
-        """清空任务历史、旧局数据和调用预算，返回扫描与修改器清除数量。"""
+    def reset_dialogue(self) -> None:
+        """清除用户原话、追问与工具轨迹，保留实际操作进度。"""
+        self._history.clear()
+        self._task_state = replace(
+            self.task_state, goal="", subject="", target_value="", last_observation="", open_question="", tool_trace=(),
+        )
+        self._save_task_state()
+
+    def start_new_goal(self) -> None:
+        """更换目标，清理扫描和对话，保留本局已经生成的修改器。"""
+        self._toolkit.service.start_new_goal()
         self._history.clear()
         self._toolkit.budget.begin_task()
         self._reset_task_state()
-        return self._toolkit.service.start_new_run()
+
+    def note_effect(self, result: str) -> None:
+        self._task_state = replace(self.task_state, effect=result, open_question="", interrupted=False)
+        self._save_task_state()
+
+    def start_new_run(self) -> tuple[int, int]:
+        """清空任务历史、旧局数据和调用预算，返回扫描与修改器清除数量。"""
+        counts = self._toolkit.service.start_new_run()
+        self._history.clear()
+        self._toolkit.budget.begin_task()
+        self._reset_task_state()
+        return counts
 
     def restore_visible_history(self, messages: Sequence[tuple[str, bool]]) -> None:
         """从界面存档恢复最近可见对话，完成后返回空。
@@ -274,10 +305,12 @@ class GameAgentSession:
         settings: ModelSettings,
         api_key: str,
         on_token: Callable[[str], None] | None = None,
+        *,
+        turn_context: TurnContext = TurnContext(),
     ) -> AgentTurnResult:
         """异步执行一轮对话并记录整体异常，返回回复和修改器。"""
         try:
-            return await self._send_internal(user_input, settings, api_key, on_token)
+            return await self._send_internal(user_input, settings, api_key, on_token, turn_context)
         except Exception as error:
             self._log_agent_error(error)
             raise
@@ -288,35 +321,55 @@ class GameAgentSession:
         settings: ModelSettings,
         api_key: str,
         on_token: Callable[[str], None] | None = None,
+        turn_context: TurnContext = TurnContext(),
     ) -> AgentTurnResult:
         """执行对话主体逻辑，返回用户可读回复和新修改器。"""
         text = user_input.strip()
         if not text:
             raise ValueError("请输入你想修改的内容")
+        meter = TurnMeter()
+        config = {"callbacks": [*self._callbacks, meter]}
         existing_ids = {item.id for item in self._toolkit.service.list_modifiers()}
         # 每轮带入的历史条数由用户在模型设置里决定，避免长对话把工具结果挤出窗口。
         limit = max(2, min(settings.context_messages, CONTEXT_MESSAGE_HARD_LIMIT))
         state = self.task_state
+        current = state.with_input(text, turn_context)
+        self._task_state = current
+        if state.subject and current.subject != state.subject:
+            state = replace(state, last_observation="", open_question="", effect="", tool_trace=())
         # 预算是「一轮工具调用」的闸门，必须每轮清零；否则整个会话累计
         # 到上限后，后面每一轮都会被拒绝，表现为 AI 忽然什么都不肯做。
         self._restart_budget()
-        agent = self._agent_builder(
-            settings,
-            api_key,
-            self._toolkit.tools,
-            self._extra_context(state, text),
-        )
-        input_messages = [*self._history[-limit:], HumanMessage(content=text)]
+        tools = self._toolkit.tools
+        extra = self._extra_context(state, text, turn_context)
+        if not settings.web_search_enabled:
+            tools = [tool for tool in tools if getattr(tool, "name", "") != "search_game_info"]
+            if turn_context.intent:
+                extra += "\n联网检索未开启，请跳过联网查询，不要请求搜索工具。"
+        agent = self._agent_builder(settings, api_key, tools, extra)
+        history = self._history[-limit:]
+        input_messages = list(history)
+        if state.goal and _continues_goal(text) and not any(
+            isinstance(item, HumanMessage) and item.content == state.goal for item in history
+        ):
+            input_messages.append(HumanMessage(content=f"此前的任务描述（仅供回顾）：{state.goal}"))
+        if turn_context.save_observation:
+            input_messages.append(HumanMessage(
+                content=f"本局最近一次只读存档对照（仅供参考）：{turn_context.save_observation[:500]}"
+            ))
+        input_messages = input_messages[-limit:]
+        input_messages.append(HumanMessage(content=text))
         if on_token is not None and hasattr(agent, "astream"):
             reply, result_messages = await self._stream_agent(
                 agent,
                 input_messages,
                 on_token,
+                config,
             )
         else:
             result = await agent.ainvoke(
                 {"messages": input_messages},
-                config=self._run_config(),
+                config=config,
             )
             result_messages = (
                 list(result.get("messages", input_messages))
@@ -336,20 +389,24 @@ class GameAgentSession:
             AIMessage(content=reply[:MAX_CONTEXT_MESSAGE_CHARS]),
         ))
         self._history = self._history[-limit:]
-        self._record_turn(state, result_messages, reply)
-        return AgentTurnResult(reply=reply, modifier=new_modifier)
+        self._record_turn(self.task_state, result_messages, reply)
+        return AgentTurnResult(
+            reply=reply, modifier=new_modifier,
+            metrics=meter.snapshot(result_messages[len(input_messages):]),
+        )
 
     async def _stream_agent(
         self,
         agent: Any,
         input_messages: list[BaseMessage],
         on_token: Callable[[str], None],
+        config: dict,
     ) -> tuple[str, list[BaseMessage]]:
         """流式执行 Agent 并收集最终状态，返回回复和最终消息列表。"""
         final_messages: list[BaseMessage] = list(input_messages)
         async for event in agent.astream(
             {"messages": input_messages},
-            config=self._run_config(),
+            config=config,
             stream_mode=["messages", "values"],
             version="v2",
         ):
@@ -372,9 +429,12 @@ class GameAgentSession:
                     on_token(text)
         return self._final_reply(final_messages), final_messages
 
-    def _extra_context(self, state: TaskState, user_input: str) -> str:
+    def _extra_context(self, state: TaskState, user_input: str, context: TurnContext) -> str:
         """把任务进度和检索到的历史记录拼成系统提示附录，返回文本。"""
-        blocks = [block for block in (state.render(), self._memory_context(user_input)) if block]
+        query = user_input
+        if state.goal and _continues_goal(user_input):
+            query = state.goal
+        blocks = [block for block in (state.render(), self._memory_context(query), context.instructions()) if block]
         return "\n\n".join(blocks)
 
     def _restart_budget(self) -> None:
@@ -467,7 +527,12 @@ class GameAgentSession:
             loaded = store.load(workspace_id)
         except (OSError, ValueError, RuntimeError):
             return TaskState(workspace_id=workspace_id)
-        return loaded if loaded is not None else TaskState(workspace_id=workspace_id)
+        if loaded is None:
+            return TaskState(workspace_id=workspace_id)
+        # 试用标识仅在原进程有效，重启后不能让用户点击不存在的确认按钮。
+        if loaded.effect == "等待玩家确认效果":
+            return replace(loaded, effect="上次试用未确认，需重新试用")
+        return loaded
 
     def _save_task_state(self) -> None:
         """把当前任务进度写回磁盘，失败时不影响本轮对话。"""
@@ -510,12 +575,6 @@ class GameAgentSession:
             if callable(logger):
                 logger(error)
                 return
-
-    def _run_config(self) -> dict[str, object] | None:
-        """构造带日志回调的运行配置，返回配置字典或空值。"""
-        if not self._callbacks:
-            return None
-        return {"callbacks": self._callbacks}
 
     def _stream_event_parts(self, event: object) -> tuple[str | None, object]:
         """兼容不同 LangGraph 版本的事件格式，返回模式和数据。"""

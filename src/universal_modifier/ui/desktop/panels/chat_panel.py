@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from universal_modifier.domain.models.session_archive import MAX_ARCHIVE_MESSAGES
 from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.domain.models.task_state import TaskState
 from universal_modifier.ui.desktop.symbols import symbol
 from universal_modifier.ui.desktop.theme import active_palette
 
@@ -289,7 +290,6 @@ class ChatPanel(QFrame):
         self._stream_body: MessageText | None = None
         self._stream_text = ""
         self._pending_stream_text = ""
-        self._awaiting_first_token = False
         self._thinking_started_at = 0.0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 20)
@@ -303,6 +303,7 @@ class ChatPanel(QFrame):
         self.hint.setWordWrap(True)
         self.game_tip = QLabel()
         self.game_tip.setObjectName("GameTip")
+        self.game_tip.setTextFormat(Qt.TextFormat.PlainText)
         self.game_tip.setWordWrap(True)
         self.game_tip.hide()
         more = QPushButton()
@@ -314,7 +315,9 @@ class ChatPanel(QFrame):
         menu = QMenu(more)
         self.save_compare_action = menu.addAction("记录普通对局存档")
         self.save_compare_action.setVisible(False)
-        self.reset_memory_action = menu.addAction("重置 AI 记忆")
+        self.new_goal_action = menu.addAction("更换修改目标")
+        self.new_goal_action.setToolTip("清空当前扫描，保留本局修改器，重新选择修改模式")
+        self.reset_memory_action = menu.addAction("重置对话记忆")
         self.reset_memory_action.setToolTip("让 AI 忘记此前的对话，聊天记录仍可查看")
         self.reset_memory_action.triggered.connect(self.reset_memory_requested.emit)
         more.setMenu(menu)
@@ -348,6 +351,7 @@ class ChatPanel(QFrame):
         self.stream_timer.setInterval(STREAM_RENDER_INTERVAL_MS)
         self.stream_timer.timeout.connect(self.flush_stream)
         self.thinking_timer = QTimer(self)
+        self.thinking_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.thinking_timer.setInterval(THINKING_TICK_MS)
         self.thinking_timer.timeout.connect(self._tick_thinking)
         self.scroll_area = QScrollArea()
@@ -366,6 +370,11 @@ class ChatPanel(QFrame):
         scrollbar.valueChanged.connect(self._scroll_value_changed)
         layout.addWidget(self.scroll_area, 1)
 
+        self.usage_label = QLabel()
+        self.usage_label.setObjectName("Hint")
+        self.usage_label.setWordWrap(True)
+        self.usage_label.hide()
+        layout.addWidget(self.usage_label)
         self.busy_label = QLabel()
         self.busy_label.setObjectName("ChatStatus")
         self.busy_label.setWordWrap(True)
@@ -526,11 +535,7 @@ class ChatPanel(QFrame):
         self._update_history_button()
 
     def begin_stream(self) -> None:
-        """创建一个等待中的 AI 气泡，先只显示「思考中」，创建后返回空。
-
-        模型的推理过程不外露：在拿到第一段真正的回复正文之前，
-        气泡只显示占位文案，拿到正文后立刻替换掉。
-        """
+        """创建「思考中」气泡，持续计时直到正文显示或本轮取消。"""
         if self._stream_row is not None:
             return
         row, content = self._create_message_row(f"{THINKING_TEXT} 0 秒", is_user=False)
@@ -539,13 +544,12 @@ class ChatPanel(QFrame):
         self._stream_body = content
         self._stream_text = ""
         self._pending_stream_text = ""
-        self._awaiting_first_token = True
         self._thinking_started_at = time.monotonic()
         self.thinking_timer.start()
 
     def _tick_thinking(self) -> None:
         """每秒刷新「思考中」气泡里的等待时长，更新后返回空。"""
-        if not self._awaiting_first_token or self._stream_body is None:
+        if self._stream_body is None or (RENDER_STREAM_LIVE and self._stream_text):
             self.thinking_timer.stop()
             return
         elapsed = int(time.monotonic() - self._thinking_started_at)
@@ -565,17 +569,11 @@ class ChatPanel(QFrame):
         """把缓存的流式文本合并写入气泡，完成后返回空。"""
         if not self._pending_stream_text:
             return
-        pending = self._pending_stream_text
+        self._stream_text += self._pending_stream_text
         self._pending_stream_text = ""
-        if self._awaiting_first_token:
-            # 第一段正文到达，替换「思考中」占位而不是接在它后面
-            self._awaiting_first_token = False
-            self.thinking_timer.stop()
-            self._stream_text = pending
-        else:
-            self._stream_text += pending
         if self._stream_body is not None and RENDER_STREAM_LIVE:
-            # 关闭实时渲染时继续显示「思考中…」，正文在结束时一次性给出
+            # 仅缓存片段时占位仍然可见，计时要持续到 finish_stream。
+            self.thinking_timer.stop()
             self._stream_body.set_content(self._stream_text)
 
     def finish_stream(self, final_text: str = "") -> None:
@@ -598,7 +596,6 @@ class ChatPanel(QFrame):
         self._stream_body = None
         self._stream_text = ""
         self._pending_stream_text = ""
-        self._awaiting_first_token = False
         self.stream_timer.stop()
 
     def cancel_stream(self) -> None:
@@ -613,7 +610,6 @@ class ChatPanel(QFrame):
         self._stream_body = None
         self._stream_text = ""
         self._pending_stream_text = ""
-        self._awaiting_first_token = False
 
     def scroll_to_bottom(self) -> None:
         """把消息滚动条移动到最新位置，完成后返回空。"""
@@ -639,6 +635,21 @@ class ChatPanel(QFrame):
         )
         self.game_tip.show()
         self.new_run_button.show()
+
+    def show_task_progress(self, state: TaskState) -> None:
+        """只显示用户能核对的目标和状态，不显示工具名或内部参数。"""
+        if state.is_empty():
+            self.game_tip.setText("局内货币数据随对局刷新。重开后请点「我开了新一局」。")
+            return
+        parts = []
+        if state.intent:
+            parts.append("只改这一次" if state.intent == "single" else "持久修改器")
+        if state.subject:
+            parts.append(f"{state.subject} → {state.target_value}" if state.target_value else state.subject)
+        if state.last_observation:
+            parts.append(f"上次报数 {state.last_observation}")
+        parts.append(state.stage)
+        self.game_tip.setText("  ·  ".join(parts))
 
     def refresh_icons(self) -> None:
         """按当前主题重建按钮图标，刷新完成后返回空。"""
@@ -678,6 +689,7 @@ class ChatPanel(QFrame):
         self._update_send_button()
         self.new_run_button.setEnabled(not busy)
         self.reset_memory_action.setEnabled(not busy)
+        self.new_goal_action.setEnabled(not busy)
         self.stop_button.setVisible(busy)
         self.stop_button.setEnabled(busy)
         if busy:

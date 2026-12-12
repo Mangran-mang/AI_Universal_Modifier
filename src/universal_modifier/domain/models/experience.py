@@ -41,3 +41,18 @@ class ExperienceRecord:
     source: str = "agent"
     id: str = field(default_factory=new_id)
     created_at: datetime = field(default_factory=utc_now)
+    executable_sha256: str = ""
+    modifier_id: str = ""
+    trial_key: str = ""
+    restart_checks: int = 0
+    recent_successes: int = 0
+    recent_failures: int = 0
+
+    @property
+    def verification_label(self) -> str:
+        if self.source == "user_confirmed":
+            return (
+                f"玩家实测 {self.created_at:%Y-%m-%d}，重启验证 {self.restart_checks}/2，"
+                f"近期同类试用成功 {max(1, self.recent_successes)} 次、失败 {self.recent_failures} 次"
+            )
+        return "项目实测" if self.source == "verified" else "待核实"

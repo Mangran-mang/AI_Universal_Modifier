@@ -6,19 +6,35 @@
 不记录模型的推测。
 """
 
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
 from universal_modifier.domain.models.common import utc_now
 
-TASK_STATE_SCHEMA_VERSION = 1
+TASK_STATE_SCHEMA_VERSION = 2
 # 注入系统提示的轨迹条数上限，太多会挤占本轮的工具结果预算。
 MAX_TRACE_ENTRIES = 10
 MAX_TRACE_SUMMARY_CHARS = 110
 MAX_TRIED_ROUTES = 6
 MAX_SCAN_SUMMARY_CHARS = 200
 MAX_QUESTION_CHARS = 160
+
+
+@dataclass(frozen=True, slots=True)
+class TurnContext:
+    """界面的结构化输入，不参与关键词匹配。"""
+
+    intent: str = ""
+    save_observation: str = ""
+
+    def instructions(self) -> str:
+        if self.intent == "persistent":
+            return "玩家选择做成持久修改器。优先生成可复用条目，做不到时明确说明。"
+        if self.intent == "single":
+            return "玩家选择只改这一次。禁止修改存档、配置、数据库、资源包或模组。"
+        return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +80,12 @@ class TaskState:
 
     workspace_id: str = ""
     turns: int = 0
+    intent: str = ""
+    goal: str = ""
+    subject: str = ""
+    target_value: str = ""
+    last_observation: str = ""
+    effect: str = ""
     inspected: bool = False
     planned: bool = False
     route: str = ""
@@ -73,6 +95,53 @@ class TaskState:
     tried_routes: tuple[str, ...] = ()
     tool_trace: tuple[ToolTraceEntry, ...] = ()
     updated_at: datetime = field(default_factory=utc_now)
+
+    def with_input(self, text: str, context: TurnContext) -> "TaskState":
+        """保留玩家原话，仅将明确的当前值或追问后的数字作为观察值。"""
+        explicit = re.fullmatch(r"(?:现在|当前|剩下|还剩)(?:是|为|有)?\s*([+-]?\d+(?:\.\d+)?)[。！]?", text)
+        number = re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text)
+        target = re.fullmatch(
+            r"(?:请|帮我|我想|我要|请帮我)?(?:把|将)?([^，。！？\n]{1,32}?)(?:修改|设置|改|设)(?:为|到|成)\s*([+-]?\d+(?:\.\d+)?)[。！]?",
+            text,
+        )
+        # 问句、模糊描述、数字反馈都不推断为新的写入目标。
+        request = target or re.fullmatch(
+            r"(?:请|帮我|我想|我要|请帮我)?(?:修改|改|调高|增加)([^，。！？\n]{1,32})[。！]?", text
+        )
+        subject = request[1].strip() if request else self.subject
+        changed = bool(request and self.subject and self.subject != subject)
+        observation = "" if changed else self.last_observation
+        if explicit:
+            observation = explicit[1]
+        elif number and self.open_question and any(
+            word in self.open_question for word in ("现在", "当前", "剩", "显示")
+        ):
+            observation = text
+        return replace(
+            self,
+            intent=context.intent or self.intent,
+            goal=text[:240] if request else self.goal or (
+                text[:240] if not explicit and not number and text not in ("继续", "接着上次继续") else ""
+            ),
+            subject=subject,
+            target_value=target[2][:48] if target else "" if changed else self.target_value,
+            effect="" if request else self.effect,
+            last_observation=observation[:48],
+        )
+
+    @property
+    def stage(self) -> str:
+        if self.interrupted:
+            return "上轮中断"
+        if self.effect:
+            return self.effect
+        if self.open_question:
+            return "等待玩家回答"
+        if self.scan_summary:
+            return "有待核对的扫描"
+        if self.planned:
+            return "已查看路线"
+        return "等待确认目标"
 
     def next_turn(
         self,
@@ -119,7 +188,8 @@ class TaskState:
     def is_empty(self) -> bool:
         """判断是否还没有任何可注入的进度，返回布尔值。"""
         return not (
-            self.inspected
+            self.intent or self.goal or self.last_observation or self.effect
+            or self.inspected
             or self.planned
             or self.route
             or self.scan_summary
@@ -134,6 +204,9 @@ class TaskState:
         if self.is_empty():
             return ""
         lines = ["## 这个会话到目前为止的进度（程序自动记录，不是模型记忆）"]
+        lines.append(f"- 当前阶段：{self.stage}")
+        if self.last_observation:
+            lines.append(f"- 玩家上次报出的数值：{self.last_observation}（需重新核实）")
         if self.turns:
             lines.append(f"- 已经进行 {self.turns} 轮对话")
         inspected = "已完成" if self.inspected else "未完成"
@@ -164,6 +237,12 @@ class TaskState:
             "version": TASK_STATE_SCHEMA_VERSION,
             "workspace_id": self.workspace_id,
             "turns": self.turns,
+            "intent": self.intent,
+            "goal": self.goal,
+            "subject": self.subject,
+            "target_value": self.target_value,
+            "last_observation": self.last_observation,
+            "effect": self.effect,
             "inspected": self.inspected,
             "planned": self.planned,
             "route": self.route,
@@ -200,6 +279,12 @@ class TaskState:
         return cls(
             workspace_id=workspace_id,
             turns=turns if isinstance(turns, int) and turns >= 0 else 0,
+            intent=data.get("intent") if data.get("intent") in ("persistent", "single") else "",
+            goal=str(data.get("goal") or "")[:240],
+            subject=str(data.get("subject") or "")[:32],
+            target_value=str(data.get("target_value") or "")[:48],
+            last_observation=str(data.get("last_observation") or "")[:48],
+            effect=str(data.get("effect") or "")[:48],
             inspected=bool(data.get("inspected")),
             planned=bool(data.get("planned")),
             route=str(data.get("route") or ""),
