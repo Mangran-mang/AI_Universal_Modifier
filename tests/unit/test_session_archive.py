@@ -42,6 +42,29 @@ class JsonSessionArchiveTest(unittest.TestCase):
             self.assertIsNone(restored.process_id)
             self.assertEqual(restored.directory, root)
 
+    def test_unreadable_archive_cannot_be_overwritten_by_delete_or_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = GameSessionArchiveService(JsonSessionArchiveRepository(root))
+            archive = root / "会话记录.json"
+            archive.write_bytes(b'{"sessions":[')
+            with self.assertRaises(OSError):
+                service.delete_session("missing")
+            with self.assertRaises(OSError):
+                service.save_session(GameWorkspace("test", None, root), (), ())
+            self.assertEqual(archive.read_bytes(), b'{"sessions":[')
+
+    def test_saving_more_than_100_sessions_keeps_oldest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = GameSessionArchiveService(JsonSessionArchiveRepository(root))
+            for i in range(103):
+                service.save_session(GameWorkspace(str(i), None, root / str(i)), (), ())
+            saved = service.load_sessions()
+            self.assertEqual({item.name for item in saved}, {str(i) for i in range(103)})
+            service.delete_session(saved[-1].workspace_id)
+            self.assertEqual(len(service.load_sessions()), 102)
+
     def test_updates_latest_session_without_duplicate(self) -> None:
         """检查同一游戏更新记录时不会产生重复会话，并返回空。"""
         with tempfile.TemporaryDirectory() as directory:

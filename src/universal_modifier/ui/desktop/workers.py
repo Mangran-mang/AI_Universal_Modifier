@@ -16,6 +16,7 @@ from universal_modifier.infrastructure.config.model_settings import ModelSetting
 from universal_modifier.infrastructure.agent.runtime.game_agent import AgentTurnResult, GameAgentSession
 from universal_modifier.domain.models.modifier import ModifierScalar
 from universal_modifier.domain.ports.modifier import ModifierValidationResult
+from universal_modifier.ui.desktop.activity_feed import ActivityFeed
 from universal_modifier.ui.desktop.async_runtime import AsyncTaskRunner
 from universal_modifier.infrastructure.game.files.meme_mayhem_campaign import set_campaign_gold
 
@@ -99,6 +100,7 @@ class AgentChatWorker(QThread):
         self._settings = settings
         self._api_key = api_key
         self._async_runner = async_runner
+        self.activity = ActivityFeed()
         self._token_lock = threading.Lock()
         self._token_buffer: list[str] = []
         self._stop_requested = threading.Event()
@@ -136,6 +138,7 @@ class AgentChatWorker(QThread):
             return await self._session.send(
                 self._user_input, self._settings, self._api_key,
                 on_token=self.collect_token, turn_context=self._turn_context,
+                activity_callback=self.activity,
             )
 
     def run(self) -> None:

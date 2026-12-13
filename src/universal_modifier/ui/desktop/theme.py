@@ -33,6 +33,9 @@ class Palette:
     accent_soft: str
     accent_border: str
     on_accent: str
+    action: str
+    action_hover: str
+    action_end: str
     # 语义色
     success: str
     success_soft: str
@@ -55,23 +58,26 @@ class Palette:
 
 LIGHT = Palette(
     name="light",
-    window="#f4f5f7",
+    window="#f4f5fb",
     surface="#ffffff",
-    surface_alt="#f8f9fb",
-    surface_sunken="#f0f2f5",
-    surface_hover="#f1f3f6",
-    surface_pressed="#e6e9ee",
-    border="#e3e6eb",
-    border_strong="#cfd4dc",
-    text="#15181d",
-    text_secondary="#5a616e",
-    text_tertiary="#8a919e",
-    accent="#2563eb",
-    accent_hover="#1d4ed8",
-    accent_pressed="#1a43b8",
-    accent_soft="#e9f0fe",
-    accent_border="#b7cdf8",
+    surface_alt="#f6f7fc",
+    surface_sunken="#eff1f9",
+    surface_hover="#e9ecf8",
+    surface_pressed="#dedff5",
+    border="#e1e4f0",
+    border_strong="#cdd3e6",
+    text="#20243d",
+    text_secondary="#515b77",
+    text_tertiary="#69738e",
+    accent="#5445cb",
+    accent_hover="#4836bd",
+    accent_pressed="#4134ae",
+    accent_soft="#eae9ff",
+    accent_border="#c8c4fc",
     on_accent="#ffffff",
+    action="#5358dc",
+    action_hover="#494ac9",
+    action_end="#6b48d9",
     success="#15803d",
     success_soft="#e8f6ec",
     success_border="#b9e2c7",
@@ -81,10 +87,10 @@ LIGHT = Palette(
     danger="#b42318",
     danger_soft="#fdeceb",
     danger_border="#f3c4c0",
-    bubble_assistant="#f2f4f7",
+    bubble_assistant="#f1f3fb",
     overlay="#ffffff",
     shadow="rgba(16, 24, 40, 0.10)",
-    selection="#cfe0fd",
+    selection="#d9d6ff",
     selection_text="#111418",
     tooltip="#1f2329",
     tooltip_text="#f4f5f7",
@@ -93,23 +99,26 @@ LIGHT = Palette(
 
 DARK = Palette(
     name="dark",
-    window="#0d0f13",
-    surface="#15181d",
-    surface_alt="#111418",
-    surface_sunken="#1b1f26",
-    surface_hover="#1f242c",
-    surface_pressed="#272d37",
-    border="#272c35",
-    border_strong="#373e4a",
-    text="#e8ebf0",
-    text_secondary="#9aa2b0",
-    text_tertiary="#6d7584",
-    accent="#3b82f6",
-    accent_hover="#5b95f7",
-    accent_pressed="#2563eb",
-    accent_soft="#1a2740",
-    accent_border="#2d4b7d",
+    window="#101321",
+    surface="#191d30",
+    surface_alt="#141829",
+    surface_sunken="#222740",
+    surface_hover="#292f4b",
+    surface_pressed="#343b59",
+    border="#2b324b",
+    border_strong="#414a6a",
+    text="#eef1ff",
+    text_secondary="#bec6df",
+    text_tertiary="#98a3c4",
+    accent="#b0a9ff",
+    accent_hover="#c5c0ff",
+    accent_pressed="#5049bd",
+    accent_soft="#302e58",
+    accent_border="#554e96",
     on_accent="#ffffff",
+    action="#565bda",
+    action_hover="#6764e0",
+    action_end="#714edc",
     success="#4ade80",
     success_soft="#132a1e",
     success_border="#215033",
@@ -119,14 +128,42 @@ DARK = Palette(
     danger="#f87171",
     danger_soft="#2e1717",
     danger_border="#592727",
-    bubble_assistant="#1b1f26",
-    overlay="#1b1f26",
+    bubble_assistant="#242a42",
+    overlay="#1f253c",
     shadow="rgba(0, 0, 0, 0.40)",
-    selection="#2a4a80",
+    selection="#4b468e",
     selection_text="#f4f5f7",
     tooltip="#f4f5f7",
     tooltip_text="#15181d",
 )
+
+@dataclass(frozen=True, slots=True)
+class LivePalette:
+    glass: tuple[str, str, str]
+    signal: str
+    orbit: str
+    points: tuple[str, ...]
+    ticks: str
+    grid: str
+
+
+_LIVE = {
+    "light": LivePalette(
+        ("#eef3ff", "#f6f7ff", "#ece9ff"), "#1264aa", "#5942cb",
+        ("#a6bde9", "#8688e3", "#4b65c9", "#3744a8"), "#8599cf", "#5268ad",
+    ),
+    "dark": LivePalette(
+        ("#09152d", "#10152e", "#1e173b"), "#72e4ff", "#b5abff",
+        ("#405795", "#786fcb", "#78b3ff", "#8ef6ff"), "#506498", "#89aefe",
+    ),
+}
+
+
+def live_palette() -> LivePalette:
+    return _LIVE[_active_theme]
+
+
+FRAME_INTERVAL_MS = 16
 
 PALETTES: dict[str, Palette] = {"light": LIGHT, "dark": DARK}
 
@@ -165,8 +202,8 @@ QFrame#Header {
     border-bottom: 1px solid @{border};
 }
 QFrame#Panel, QWidget#ChatMessages { background: @{surface}; }
-QFrame#Sidebar { background: @{surface_alt}; border-right: 1px solid @{border}; }
-QFrame#Inspector { background: @{surface_alt}; border-left: 1px solid @{border}; }
+QFrame#Sidebar { background: @{surface_alt}; }
+QFrame#Inspector { background: @{surface_alt}; }
 QFrame#Floating { background: @{surface}; }
 
 QSplitter::handle { background: @{border}; }
@@ -177,9 +214,10 @@ QLabel#Brand { font-size: 16px; font-weight: 650; }
 QLabel#BrandSubtitle { color: @{text_tertiary}; font-size: 12px; }
 QLabel#PanelTitle { font-size: 20px; font-weight: 700; }
 QLabel#WelcomeTitle { font-size: 26px; font-weight: 700; }
-QLabel#InspectorTitle { font-size: 17px; font-weight: 650; }
-QLabel#SidebarTitle, QLabel#PanelEyebrow {
-    color: @{text_tertiary}; font-size: 12px; font-weight: 600;
+QLabel#InspectorTitle { font-size: 16px; font-weight: 650; }
+QLabel#SidebarTitle { font-size: 16px; font-weight: 650; }
+QLabel#PanelEyebrow {
+    color: @{accent}; font-size: 12px; font-weight: 600;
 }
 QLabel#SectionTitle, QLabel#SelectionName, QLabel#EmptyTitle {
     color: @{text}; font-size: 14px; font-weight: 650;
@@ -192,16 +230,13 @@ QLabel#Hint { color: @{text_tertiary}; font-size: 12px; }
 QLabel#ErrorText { color: @{danger}; font-size: 12px; }
 QLabel#GameTip {
     color: @{text_secondary}; font-size: 12px;
-    background: @{surface_sunken}; border-radius: 8px; padding: 7px 10px;
+    background: @{bubble_assistant}; border-radius: 10px; padding: 8px 12px;
 }
-QLabel#ChatStatus {
-    color: @{accent}; background: @{accent_soft};
-    border: 1px solid @{accent_border};
-    border-radius: 9px; padding: 8px 12px; font-size: 13px;
-}
+QListWidget#ActivitySteps { background: transparent; border: none; padding: 0; }
+QListWidget#ActivitySteps::item { border: none; padding: 0; }
 QLabel#ModelChip, QLabel#StepNumber {
-    background: @{surface_sunken}; color: @{text_secondary};
-    border: 1px solid @{border}; border-radius: 11px;
+    background: @{accent_soft}; color: @{accent};
+    border: 1px solid transparent; border-radius: 12px;
     padding: 4px 11px; font-size: 12px;
 }
 QLabel#Status {
@@ -248,17 +283,29 @@ QPushButton:disabled {
 QPushButton#SecondaryButton {
     background: @{surface_alt}; border-color: @{border};
 }
+QPushButton#SecondaryButton:checked { background: @{accent_soft}; border-color: @{accent_border}; color: @{accent}; }
 QPushButton#SecondaryButton:hover {
     background: @{surface_hover}; border-color: @{border_strong};
 }
 
-QPushButton#SettingsButton { min-height: 30px; font-size: 12px; border-radius: 8px; }
+QPushButton#SettingsButton {
+    min-height: 30px; font-size: 13px; border-radius: 9px;
+    background: transparent; border: 1px solid transparent; color: @{text_secondary};
+}
+QPushButton#SettingsButton:hover { background: @{surface_sunken}; color: @{text}; }
+QPushButton#LiveDismiss {
+    min-height: 0; padding: 0; border-radius: 8px;
+    font-size: 12px; border-color: @{accent_border}; color: @{accent}; background: @{surface};
+}
+QPushButton#LiveDismiss:hover { background: @{accent_soft}; border-color: @{accent}; }
+QPushButton#SmallButton[fieldKey] { background: @{accent_soft}; color: @{accent}; border-color: transparent; }
+QPushButton#SmallButton[fieldKey]:hover { border-color: @{accent}; }
 QPushButton#SmallButton {
     min-height: 27px; padding: 0 10px; border-radius: 7px; font-size: 12px;
 }
 QPushButton#AddButton {
-    min-height: 0; padding: 0; background: @{surface_sunken};
-    border: 1px solid @{border}; border-radius: 8px; font-size: 18px;
+    min-height: 26px; padding: 0; background: @{accent_soft};
+    border: 1px solid transparent; border-radius: 9px; font-size: 16px;
     color: @{text_secondary};
 }
 QPushButton#AddButton:hover {
@@ -273,14 +320,16 @@ QPushButton#IconButton {
     padding: 0; border-radius: 8px; background: transparent;
     border: 1px solid transparent;
 }
+QPushButton#IconButton:checked { background: @{accent_soft}; }
 QPushButton#IconButton:hover { background: @{surface_hover}; border-color: @{border}; }
 
 QPushButton#PrimaryButton, QPushButton#SendButton {
-    background: @{accent}; border: 1px solid @{accent}; color: @{on_accent};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @{action}, stop:1 @{action_end});
+    border: 1px solid transparent; color: @{on_accent};
     font-weight: 600;
 }
 QPushButton#PrimaryButton:hover, QPushButton#SendButton:hover {
-    background: @{accent_hover}; border-color: @{accent_hover};
+    background: @{action_hover}; border-color: @{action_hover};
 }
 QPushButton#PrimaryButton:pressed, QPushButton#SendButton:pressed {
     background: @{accent_pressed}; border-color: @{accent_pressed};
@@ -308,7 +357,7 @@ QFrame#SelectionCard, QFrame#PendingCard, QFrame#FieldCard, QFrame#NoteCard {
 }
 QFrame#FieldCard:hover { border-color: @{border_strong}; }
 QFrame#NoteCard { background: @{surface_alt}; }
-QFrame#PendingCard { background: @{surface_alt}; border-style: dashed; }
+QFrame#PendingCard { background: @{surface}; border-color: @{accent_border}; }
 QFrame#Divider { background: @{border}; max-height: 1px; border: 0; }
 QFrame#ActionBar {
     background: @{surface_alt}; border-top: 1px solid @{border};
@@ -356,15 +405,15 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:hover { border-color: @{accent}; }
 QCheckBox::indicator:checked {
-    background: @{accent}; border-color: @{accent};
+    background: @{action}; border-color: @{action};
     image: url(:/qt-project.org/styles/commonstyle/images/standardbutton-apply-16.png);
 }
 
 QFrame#Composer {
-    background: @{surface}; border: 1px solid @{border_strong}; border-radius: 14px;
+    background: @{surface_alt}; border: 1px solid @{border_strong}; border-radius: 16px;
 }
 QFrame#Composer:hover { border-color: @{text_tertiary}; }
-QFrame#Composer[editing="true"] { border-color: @{accent}; }
+QFrame#Composer[editing="true"] { background: @{surface}; border-color: @{accent}; }
 QPlainTextEdit#ComposerInput {
     background: transparent; border: 0; border-radius: 4px; padding: 1px;
 }
@@ -414,8 +463,11 @@ QListWidget#PackList::item { padding: 7px 10px; border-radius: 8px; }
 QTextBrowser#LessonReader { padding: 14px 16px; }
 
 /* ---------- 聊天气泡 ---------- */
-QFrame#AssistantBubble { background: @{bubble_assistant}; border-radius: 14px; }
-QFrame#UserBubble { background: @{accent}; border-radius: 14px; }
+QFrame#AssistantBubble { background: @{bubble_assistant}; border-radius: 15px; border-top-left-radius: 5px; }
+QFrame#UserBubble {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0.6, stop:0 @{action}, stop:1 @{action_end});
+    border-radius: 15px; border-top-right-radius: 5px;
+}
 QLabel#BubbleRole { color: @{text_tertiary}; font-size: 11px; font-weight: 600; }
 QTextEdit#BubbleText {
     background: transparent; border: none; color: @{text}; font-size: 14px;
@@ -447,8 +499,8 @@ QTabBar::tab {
 }
 QTabBar::tab:hover { background: @{surface_hover}; color: @{text}; }
 QTabBar::tab:selected {
-    background: @{surface}; color: @{accent}; font-weight: 600;
-    border-color: @{border};
+    background: @{accent_soft}; color: @{accent}; font-weight: 600;
+    border-color: transparent;
 }
 QTabBar#PanelTabs::tab { padding: 6px 18px; }
 

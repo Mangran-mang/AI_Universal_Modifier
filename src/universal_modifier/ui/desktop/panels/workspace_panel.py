@@ -1,12 +1,13 @@
 """左侧游戏会话选择面板。"""
 
-from PySide6.QtCore import QFileInfo, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QFileInfo, QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QFrame,
     QFileIconProvider,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -20,6 +21,9 @@ from PySide6.QtWidgets import (
 from universal_modifier.domain.models.workspace import GameWorkspace
 from universal_modifier.ui.desktop.symbols import symbol
 from universal_modifier.ui.desktop.theme import active_palette
+
+
+PAGE_SIZE = 10
 
 
 class SessionDelegate(QStyledItemDelegate):
@@ -81,10 +85,18 @@ class WorkspacePanel(QFrame):
     folder_requested = Signal()
     workspace_selected = Signal(str)
     rename_requested = Signal(str)
+    delete_requested = Signal(str)
+    message_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """构建游戏列表和添加按钮，初始化后返回空。"""
         super().__init__(parent)
+        self._workspaces: dict[str, GameWorkspace] = {}
+        self._history: dict[str, tuple[str, ...]] = {}
+        self._icons: dict[str, QIcon] = {}
+        self._matches: dict[str, str] = {}
+        self._active_id = ""
+        self._page = 0
         self.setObjectName("Sidebar")
         self.setMinimumWidth(196)
         layout = QVBoxLayout(self)
@@ -100,12 +112,20 @@ class WorkspacePanel(QFrame):
         self.add_button.setAccessibleName("添加游戏")
         self.add_button.setToolTip("添加游戏")
         self.add_button.setObjectName("AddButton")
-        self.add_button.setIcon(symbol("plus", 14))
         self.add_button.setFixedSize(28, 28)
         self.add_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_button.clicked.connect(self.show_add_menu)
         heading.addWidget(self.add_button)
         layout.addLayout(heading)
+
+        self.search = QLineEdit()
+        self.search.setAccessibleName("搜索游戏或聊天记录")
+        self.search.setPlaceholderText("搜索游戏或对话")
+        self.search.setToolTip("搜索游戏名、目录或聊天内容  Ctrl+K")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._search_changed)
+        self.search.returnPressed.connect(self._open_first)
+        layout.addWidget(self.search)
 
         self.empty_label = QLabel("还没有游戏会话\n点右上角加号添加")
         self.empty_label.setObjectName("Hint")
@@ -121,18 +141,50 @@ class WorkspacePanel(QFrame):
         self.session_list.setSpacing(4)
         self.session_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.session_list.currentItemChanged.connect(self.emit_selected_workspace)
+        self.session_list.itemClicked.connect(self._jump_to_match)
         self.session_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.session_list.customContextMenuRequested.connect(self.show_session_menu)
         self.session_list.hide()
         layout.addWidget(self.session_list, 1)
 
+        self.pager = QWidget()
+        pages = QHBoxLayout(self.pager)
+        pages.setContentsMargins(0, 0, 0, 0)
+        self.previous_button = self._icon_button("上一页")
+        self.next_button = self._icon_button("下一页")
+        self.previous_button.clicked.connect(lambda: self._show_page(self._page - 1))
+        self.next_button.clicked.connect(lambda: self._show_page(self._page + 1))
+        self.page_label = QLabel()
+        self.page_label.setObjectName("Hint")
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pages.addWidget(self.previous_button)
+        pages.addWidget(self.page_label, 1)
+        pages.addWidget(self.next_button)
+        layout.addWidget(self.pager)
+        self.pager.hide()
+
+        actions = QHBoxLayout()
         self.rename_button = QPushButton("重命名会话")
         self.rename_button.setObjectName("SecondaryButton")
-        self.rename_button.setIcon(symbol("pencil", 14))
         self.rename_button.setEnabled(False)
         self.rename_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.rename_button.clicked.connect(self.request_rename_current)
-        layout.addWidget(self.rename_button)
+        actions.addWidget(self.rename_button, 1)
+        self.delete_button = self._icon_button("删除游戏会话")
+        self.delete_button.setEnabled(False)
+        self.delete_button.clicked.connect(self.request_delete_current)
+        actions.addWidget(self.delete_button)
+        layout.addLayout(actions)
+        self.refresh_icons()
+
+    @staticmethod
+    def _icon_button(label: str) -> QPushButton:
+        button = QPushButton()
+        button.setAccessibleName(label)
+        button.setToolTip(label)
+        button.setObjectName("IconButton")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        return button
 
     def show_add_menu(self) -> None:
         """弹出游戏来源菜单，展示完成后返回空。"""
@@ -156,34 +208,119 @@ class WorkspacePanel(QFrame):
         source = f"运行进程 · PID {workspace.process_id}" if workspace.process_id else "游戏文件夹"
         return f"{workspace.name}\n{source}"
 
+    def restore_workspaces(self, entries: list[tuple[GameWorkspace, tuple[str, ...]]]) -> None:
+        """批量登记历史会话，仅为第一页创建列表项。"""
+        for workspace, messages in entries:
+            self._workspaces[workspace.id] = workspace
+            self._history[workspace.id] = messages
+        self._filter()
+
     def add_workspace(self, workspace: GameWorkspace) -> None:
-        """向会话列表添加一个游戏，添加完成后返回空。"""
-        if self.find_workspace_item(workspace.id) is not None:
-            return
-        item = QListWidgetItem(self.session_item_text(workspace))
-        executable = workspace.executable_path or workspace.directory / (workspace.directory.name + ".exe")
-        icon = QIcon()
-        info = QFileInfo(str(executable))
-        if info.isFile() and info.size():
-            icon = QFileIconProvider().icon(info)
-        used_fallback = icon.isNull()
-        item.setIcon(icon if not used_fallback else QIcon(symbol("game", 24, active_palette().accent)))
-        item.setData(Qt.ItemDataRole.UserRole, workspace.id)
-        item.setData(Qt.ItemDataRole.UserRole + 1, used_fallback)
-        item.setToolTip(str(workspace.directory))
-        item.setSizeHint(QSize(0, 56))
-        self.session_list.addItem(item)
-        self.empty_label.hide()
-        self.session_list.show()
-        self.rename_button.setEnabled(True)
+        self._workspaces[workspace.id] = workspace
+        self._filter()
 
     def update_workspace(self, workspace: GameWorkspace) -> None:
-        """刷新游戏会话的名称和类型显示，更新完成后返回空。"""
-        item = self.find_workspace_item(workspace.id)
-        if item is None:
-            return
-        item.setText(self.session_item_text(workspace))
-        item.setToolTip(str(workspace.directory))
+        self._workspaces[workspace.id] = workspace
+        self._filter()
+
+    def update_history(self, workspace_id: str, messages: tuple[str, ...]) -> None:
+        self._history[workspace_id] = messages
+        if self.search.text().strip():
+            self._filter()
+
+    def remove_workspace(self, workspace_id: str) -> str | None:
+        """移除条目，返回适合接替当前会话的游戏。"""
+        row = max(0, self.session_list.currentRow())
+        self._workspaces.pop(workspace_id, None)
+        self._history.pop(workspace_id, None)
+        self._icons.pop(workspace_id, None)
+        if self._active_id == workspace_id:
+            self._active_id = ""
+        self._filter()
+        if self.session_list.count():
+            item = self.session_list.item(min(row, self.session_list.count() - 1))
+            return item.data(Qt.ItemDataRole.UserRole)
+        return next(iter(self._workspaces), None)
+
+    def _open_first(self) -> None:
+        if self.session_list.count():
+            self.session_list.setCurrentRow(0)
+            self._jump_to_match(self.session_list.item(0))
+
+    def _jump_to_match(self, item: QListWidgetItem) -> None:
+        key = item.data(Qt.ItemDataRole.UserRole)
+        query = self.search.text().strip()
+        if key == self._active_id and query and self._matches.get(key):
+            self.message_requested.emit(query)
+
+    def _search_changed(self) -> None:
+        self._page = 0
+        self._filter(reveal_active=not self.search.text().strip())
+
+    def _filter(self, *, reveal_active: bool = False) -> None:
+        query = self.search.text().strip().casefold()
+        self._matches.clear()
+        for key, workspace in self._workspaces.items():
+            if not query or query in workspace.name.casefold():
+                self._matches[key] = ""
+            elif query in str(workspace.directory).casefold():
+                self._matches[key] = str(workspace.directory)
+            else:
+                for message in reversed(self._history.get(key, ())):
+                    pos = message.casefold().find(query)
+                    if pos >= 0:
+                        start = max(0, pos - 4)
+                        snippet = " ".join(message[start:start + 80].split())
+                        self._matches[key] = ("…" if start else "") + snippet
+                        break
+        if reveal_active and self._active_id in self._matches:
+            self._page = list(self._matches).index(self._active_id) // PAGE_SIZE
+        self._show_page(self._page)
+
+    def _show_page(self, page: int) -> None:
+        count = len(self._matches)
+        pages = max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE)
+        self._page = max(0, min(page, pages - 1))
+        start = self._page * PAGE_SIZE
+        with QSignalBlocker(self.session_list):
+            self.session_list.clear()
+            for key in list(self._matches)[start:start + PAGE_SIZE]:
+                workspace = self._workspaces[key]
+                detail = self._matches[key]
+                text = f"{workspace.name}\n{detail}" if detail else self.session_item_text(workspace)
+                item = QListWidgetItem(text)
+                item.setIcon(self._icon(workspace))
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setToolTip(str(workspace.directory) + (f"\n{detail}" if detail else ""))
+                item.setSizeHint(QSize(0, 56))
+                self.session_list.addItem(item)
+                if key == self._active_id:
+                    self.session_list.setCurrentItem(item)
+            self.session_list.scrollToTop()
+        self.empty_label.setText("没有匹配的会话\n试试其他关键词" if self._workspaces
+                                 else "还没有游戏会话\n点右上角加号添加")
+        self.empty_label.setVisible(not count)
+        self.session_list.setVisible(bool(count))
+        self.pager.setVisible(pages > 1)
+        self.previous_button.setEnabled(self._page > 0)
+        self.next_button.setEnabled(self._page + 1 < pages)
+        self.page_label.setText(f"{self._page + 1} / {pages}  ·  {count} 个")
+        self._sync_actions()
+
+    def _sync_actions(self) -> None:
+        selected = self.session_list.currentItem() is not None
+        self.rename_button.setEnabled(selected)
+        self.delete_button.setEnabled(selected)
+
+    def _icon(self, workspace: GameWorkspace) -> QIcon:
+        if workspace.id not in self._icons:
+            executable = workspace.executable_path or workspace.directory / (workspace.directory.name + ".exe")
+            info = QFileInfo(str(executable))
+            icon = QFileIconProvider().icon(info) if info.isFile() and info.size() else QIcon()
+            if icon.isNull():
+                icon = QIcon(symbol("game", 24, active_palette().accent))
+            self._icons[workspace.id] = icon
+        return self._icons[workspace.id]
 
     def find_workspace_item(self, workspace_id: str) -> QListWidgetItem | None:
         """按工作区标识查找列表项，返回列表项或空值。"""
@@ -195,13 +332,19 @@ class WorkspacePanel(QFrame):
 
     def select_workspace(self, workspace_id: str) -> None:
         """选中指定游戏的会话项，选中后返回空。"""
+        if workspace_id not in self._workspaces:
+            return
+        self._active_id = workspace_id
+        if workspace_id not in self._matches:
+            self.search.clear()
         item = self.find_workspace_item(workspace_id)
         if item is None:
-            return
-        self.session_list.blockSignals(True)
-        self.session_list.setCurrentItem(item)
-        self.session_list.blockSignals(False)
-        self.rename_button.setEnabled(True)
+            self._show_page(list(self._matches).index(workspace_id) // PAGE_SIZE)
+            item = self.find_workspace_item(workspace_id)
+        with QSignalBlocker(self.session_list):
+            self.session_list.setCurrentItem(item)
+            self.session_list.scrollToItem(item)
+        self._sync_actions()
 
     def show_session_menu(self, position: QPoint) -> None:
         """显示会话右键菜单，显示完成后返回空。"""
@@ -209,10 +352,16 @@ class WorkspacePanel(QFrame):
         if item is None:
             return
         self.session_list.setCurrentItem(item)
+        key = item.data(Qt.ItemDataRole.UserRole)
         menu = QMenu(self)
-        rename_action = menu.addAction("重命名会话")
-        rename_action.triggered.connect(self.request_rename_current)
-        menu.exec(self.session_list.mapToGlobal(position))
+        menu.addAction("重命名会话").triggered.connect(lambda: self.rename_requested.emit(key))
+        menu.addAction("删除游戏会话…").triggered.connect(lambda: self.delete_requested.emit(key))
+        menu.exec(self.session_list.viewport().mapToGlobal(position))
+
+    def request_delete_current(self) -> None:
+        item = self.session_list.currentItem()
+        if item is not None:
+            self.delete_requested.emit(item.data(Qt.ItemDataRole.UserRole))
 
     def request_rename_current(self) -> None:
         """请求重命名当前游戏会话，信号发出后返回空。"""
@@ -232,14 +381,14 @@ class WorkspacePanel(QFrame):
             self.workspace_selected.emit(workspace_id)
 
     def workspace_count(self) -> int:
-        """读取游戏会话数量，并返回当前列表项数。"""
-        return self.session_list.count()
+        """返回全部游戏数，不受搜索和分页影响。"""
+        return len(self._workspaces)
 
     def refresh_icons(self) -> None:
-        """按当前主题重绘没有真实游戏图标的列表项，刷新完成后返回空。"""
-        fallback = QIcon(symbol("game", 24, active_palette().accent))
-        for index in range(self.session_list.count()):
-            item = self.session_list.item(index)
-            if item.icon().isNull() or item.data(Qt.ItemDataRole.UserRole + 1):
-                item.setIcon(fallback)
-                item.setData(Qt.ItemDataRole.UserRole + 1, True)
+        self.add_button.setIcon(symbol("plus", 14, active_palette().accent))
+        self.rename_button.setIcon(symbol("pencil", 14))
+        self.previous_button.setIcon(symbol("previous", 16))
+        self.next_button.setIcon(symbol("next", 16))
+        self.delete_button.setIcon(symbol("trash", 16))
+        self._icons.clear()
+        self._show_page(self._page)

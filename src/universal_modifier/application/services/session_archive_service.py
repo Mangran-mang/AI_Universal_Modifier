@@ -32,19 +32,20 @@ class GameSessionArchiveService:
     ) -> None:
         """保存游戏会话和最新聊天记录，保存后返回空。"""
         now = datetime.now(UTC)
-        existing = {
-            item.workspace_id: item for item in self._repository.load_all()
-        }.get(workspace.id)
-        context = existing.context_messages if existing is not None else None
-        if context_messages is not None:
-            context = tuple(context_messages)
+        context = tuple(context_messages) if context_messages is not None else None
+        if context_messages is None:
+            existing = next(
+                (item for item in self._repository.load_all() if item.workspace_id == workspace.id), None
+            )
+            if existing is not None:
+                context = existing.context_messages
         session = SavedGameSession(
             workspace_id=workspace.id,
             name=workspace.name,
             executable_path=workspace.executable_path,
             directory=workspace.directory,
             messages=tuple(messages),
-            created_at=existing.created_at if existing is not None else workspace.created_at,
+            created_at=workspace.created_at,
             updated_at=now,
             context_messages=context,
         )

@@ -5,7 +5,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtGui import QCloseEvent, QIcon, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -31,7 +31,7 @@ from universal_modifier.application.services.game_selection_service import GameS
 from universal_modifier.application.services.game_tool_service import GameToolService
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
 from universal_modifier.infrastructure.config.api_key_store import ApiKeyStore
-from universal_modifier.infrastructure.config.theme_store import save_theme
+from universal_modifier.infrastructure.config.theme_store import load_orbit_limit, save_orbit_limit, save_theme
 from universal_modifier.infrastructure.config.model_settings import (
     MODEL_PRESETS,
     ModelSettings,
@@ -58,6 +58,7 @@ from universal_modifier.domain.models.modifier import (
 )
 from universal_modifier.domain.models.session_archive import (
     MAX_CONTEXT_MESSAGES,
+    SavedGameSession,
     SessionMessage,
 )
 from universal_modifier.domain.models.workspace import GameWorkspace
@@ -75,7 +76,7 @@ from universal_modifier.ui.desktop.pages.game_session_page import GameSessionPag
 from universal_modifier.ui.desktop.panels.chat_panel import ChatPanel
 from universal_modifier.ui.desktop.panels.modifier_panel import ModifierPanel
 from universal_modifier.ui.desktop.panels.workspace_panel import WorkspacePanel
-from universal_modifier.ui.desktop.symbols import symbol
+from universal_modifier.ui.desktop.symbols import application_icon, symbol
 from universal_modifier.ui.desktop.theme import application_stylesheet, is_dark
 from universal_modifier.ui.desktop.workers import (
     AgentChatWorker,
@@ -121,7 +122,9 @@ class MainWindow(QMainWindow):
         self._write_manifest_reader = write_manifest_reader
         self._data_directory_text = data_directory_text
         self.current_workspace: GameWorkspace | None = None
-        self._sessions: dict[str, tuple[GameWorkspace, GameSessionPage]] = {}
+        self._orbit_limit = load_orbit_limit()
+        self._workspace_ids: dict[str, str] = {}
+        self._unopened: dict[str, SavedGameSession] = {}
         self._sessions_by_workspace_id: dict[str, tuple[GameWorkspace, GameSessionPage]] = {}
         self._pack_services: dict[str, ExperiencePackService] = {}
         self._agent_sessions: dict[str, GameAgentSession] = {}
@@ -145,7 +148,7 @@ class MainWindow(QMainWindow):
         self._lock_timer.setInterval(LOCK_REPEAT_INTERVAL_MS)
         self._lock_timer.timeout.connect(self.apply_locked_values)
         self.setWindowTitle("AI 万能修改器")
-        self.setWindowIcon(QIcon(symbol("app", 64)))
+        self.setWindowIcon(application_icon())
         self.setMinimumSize(700, 540)
         available = self.screen().availableGeometry()
         self.resize(min(1420, available.width() - 36), min(860, available.height() - 64))
@@ -185,6 +188,10 @@ class MainWindow(QMainWindow):
         self.workspace_panel.folder_requested.connect(self.choose_folder)
         self.workspace_panel.workspace_selected.connect(self.select_workspace)
         self.workspace_panel.rename_requested.connect(self.rename_session)
+        self.workspace_panel.delete_requested.connect(self.delete_session)
+        self.workspace_panel.message_requested.connect(self.reveal_chat_message)
+        self.search_shortcut = QShortcut("Ctrl+K", self)
+        self.search_shortcut.activated.connect(self.focus_game_search)
         self.restore_saved_sessions()
         self._arrange_panels()
 
@@ -219,6 +226,17 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(18, 8, 18, 8)
         layout.setSpacing(10)
 
+        self._sidebar_owner: ChatPanel | None = None
+        self.sidebar_button = QPushButton()
+        self.sidebar_button.setObjectName("IconButton")
+        self.sidebar_button.setIcon(symbol("sidebar", 18))
+        self.sidebar_button.setCheckable(True)
+        self.sidebar_button.setChecked(True)
+        self.sidebar_button.setShortcut("Ctrl+B")
+        self.sidebar_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_button.toggled.connect(self.set_sidebar_visible)
+        self._sidebar_label(True)
+        layout.addWidget(self.sidebar_button)
         mark = QLabel()
         mark.setPixmap(symbol("app", 30))
         layout.addWidget(mark)
@@ -267,6 +285,30 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.theme_button)
         return header
 
+    def _sidebar_label(self, visible: bool) -> None:
+        label = "收起我的游戏" if visible else "展开我的游戏"
+        self.sidebar_button.setToolTip(f"{label}  Ctrl+B")
+        self.sidebar_button.setAccessibleName(label)
+
+    def _live_view_changed(self, panel: ChatPanel, opened: bool) -> None:
+        if opened:
+            if self.current_session and self.chat_panel is panel and self.sidebar_button.isChecked():
+                self.sidebar_button.setChecked(False)
+                self._sidebar_owner = panel
+        elif self._sidebar_owner is panel:
+            self.sidebar_button.setChecked(True)
+
+    def set_sidebar_visible(self, visible: bool) -> None:
+        # 用户手动操作侧栏后，关闭实况时不再强制改变其选择。
+        self._sidebar_owner = None
+        self.workspace_panel.setVisible(visible)
+        self._sidebar_label(visible)
+
+    def focus_game_search(self) -> None:
+        self.sidebar_button.setChecked(True)
+        self.workspace_panel.search.setFocus()
+        self.workspace_panel.search.selectAll()
+
     def toggle_theme(self) -> None:
         """在深色与浅色主题之间切换并重建图标，切换完成后返回空。"""
         theme = "dark" if not is_dark() else "light"
@@ -278,15 +320,21 @@ class MainWindow(QMainWindow):
         save_theme(theme)
         self.status_label.setText("已切换到深色主题" if theme == "dark" else "已切换到浅色主题")
 
+    def _change_orbit_limit(self, limit: int) -> None:
+        self._orbit_limit = limit
+        for _, page in self._sessions_by_workspace_id.values():
+            page.chat_panel.live.set_orbit_limit(limit)
+        if not save_orbit_limit(limit):
+            self.status_label.setText("轨道上限已调整，外观设置写入失败，重启后将还原")
+
     def _refresh_icons(self) -> None:
         """按当前主题重建所有内嵌图标，避免图标停留在旧主题的颜色上。"""
         self.pack_button.setIcon(QIcon(symbol("library", 16)))
         self.settings_button.setIcon(QIcon(symbol("sliders", 16)))
-        for _, page in self._sessions.values():
+        for _, page in self._sessions_by_workspace_id.values():
             page.chat_panel.refresh_icons()
             page.modifier_panel.refresh_icons()
-        self.workspace_panel.add_button.setIcon(symbol("plus", 14))
-        self.workspace_panel.rename_button.setIcon(symbol("pencil", 14))
+        self.sidebar_button.setIcon(symbol("sidebar", 18))
         self.workspace_panel.refresh_icons()
 
     def resizeEvent(self, event) -> None:
@@ -300,7 +348,7 @@ class MainWindow(QMainWindow):
         self.model_chip.setVisible(not self._compact)
         self.panel_tabs.setVisible(self._compact and self.current_session is not None)
         chat_selected = self.panel_tabs.currentIndex() == 0
-        for _, page in self._sessions.values():
+        for _, page in self._sessions_by_workspace_id.values():
             page.chat_panel.setVisible(not self._compact or chat_selected)
             page.modifier_panel.setVisible(not self._compact or not chat_selected)
 
@@ -401,7 +449,7 @@ class MainWindow(QMainWindow):
 
     def add_game_workspace(self, workspace: GameWorkspace) -> None:
         """为新游戏询问会话名称，已有游戏则直接打开原会话。"""
-        if self.session_key(workspace) in self._sessions:
+        if self.session_key(workspace) in self._workspace_ids:
             self.activate_workspace(workspace)
             return
         dialog = SessionDetailsDialog(default_name=workspace.name, parent=self)
@@ -423,10 +471,15 @@ class MainWindow(QMainWindow):
         page = GameSessionPage(
             workspace, restored_messages=restored_messages, context_messages=context_messages
         )
+        page.chat_panel.live.set_orbit_limit(self._orbit_limit)
+        page.chat_panel.live.orbit_limit_changed.connect(self._change_orbit_limit)
         page.chat_panel.message_sent.connect(self.handle_user_message)
         page.chat_panel.reset_memory_requested.connect(lambda: self.reset_conversation_memory(page))
         page.chat_panel.new_goal_action.triggered.connect(lambda: self.handle_new_run(page, new_goal=True))
         page.chat_panel.stop_requested.connect(self.cancel_agent_turn)
+        page.chat_panel.live_view_changed.connect(
+            lambda opened: self._live_view_changed(page.chat_panel, opened)
+        )
         panel = page.modifier_panel
         panel.modifier_selected.connect(lambda key: self.manage_modifier(page, "select", key))
         panel.rename_requested.connect(lambda: self.manage_modifier(page, "rename"))
@@ -449,10 +502,9 @@ class MainWindow(QMainWindow):
                 lambda amount: self.prepare_gold_mod(page, amount)
             )
         page.new_run_requested.connect(self.handle_new_run)
-        self._sessions[self.session_key(workspace)] = (workspace, page)
+        self._workspace_ids[self.session_key(workspace)] = workspace.id
         self._sessions_by_workspace_id[workspace.id] = (workspace, page)
         self.session_stack.addWidget(page)
-        self.workspace_panel.add_workspace(workspace)
         self.load_persisted_modifier(page)
         return page
 
@@ -608,35 +660,33 @@ class MainWindow(QMainWindow):
 
     def activate_workspace(self, workspace: GameWorkspace) -> None:
         """打开游戏已有会话或新建独立会话，完成后返回空。"""
-        record = self._sessions.get(self.session_key(workspace))
-        if record is None:
-            page = self.create_session_page(workspace)
-            record = (workspace, page)
-            self.save_session_page(page)
-        active_workspace, page = record
-        self.show_session(active_workspace, page)
+        existing_id = self._workspace_ids.get(self.session_key(workspace))
+        if existing_id is not None:
+            self.select_workspace(existing_id)
+            return
+        page = self.create_session_page(workspace)
+        self.workspace_panel.add_workspace(workspace)
+        self.show_session(workspace, page)
+        self.save_session_page(page)
 
     def restore_saved_sessions(self) -> None:
-        """从本地存档恢复游戏列表和聊天记录，完成后返回空。"""
+        """仅为当前会话构建页面，其他游戏保留可搜索的存档。"""
         if self._session_archive is None:
             return
-        restored: list[tuple[GameWorkspace, GameSessionPage]] = []
+        entries = []
         for saved in self._session_archive.load_sessions():
             workspace = self._session_archive.workspace_from_saved(saved)
-            if self.session_key(workspace) in self._sessions:
+            key = self.session_key(workspace)
+            if key in self._workspace_ids or workspace.id in self._unopened:
                 continue
-            messages = [
-                (item.content, item.role is MessageRole.USER)
-                for item in saved.messages
-            ]
-            page = self.create_session_page(
-                workspace, messages or None, self._session_archive.context_from_saved(saved)
-            )
-            restored.append((workspace, page))
-        if restored:
-            workspace, page = restored[0]
-            self.show_session(workspace, page)
-            self.status_label.setText(f"已恢复上次会话：{workspace.name}")
+            self._workspace_ids[key] = workspace.id
+            self._unopened[workspace.id] = saved
+            entries.append((workspace, tuple(message.content for message in saved.messages)))
+        self.workspace_panel.restore_workspaces(entries)
+        if entries:
+            first = entries[0][0]
+            self.select_workspace(first.id)
+            self.status_label.setText(f"已恢复上次会话：{first.name}")
 
     def session_messages(self, page: GameSessionPage) -> tuple[SessionMessage, ...]:
         """把界面聊天记录转换为存档消息，返回消息元组。"""
@@ -653,16 +703,18 @@ class MainWindow(QMainWindow):
         session = self._agent_sessions.get(page.workspace.id)
         if isinstance(session, GameAgentSession):
             page.chat_panel.show_task_progress(session.task_state)
+        messages = self.session_messages(page)
+        self.workspace_panel.update_history(page.workspace.id, tuple(item.content for item in messages))
         if self._session_archive is None:
             return
         try:
             self._session_archive.save_session(
                 page.workspace,
-                self.session_messages(page),
+                messages,
                 page.context_messages,
             )
-        except (OSError, RuntimeError):
-            return
+        except (OSError, RuntimeError) as error:
+            self.status_label.setText(f"会话未保存：{error}")
 
     def show_session(self, workspace: GameWorkspace, page: GameSessionPage) -> None:
         """切换到指定游戏会话并同步左侧选中状态，完成后返回空。"""
@@ -680,10 +732,69 @@ class MainWindow(QMainWindow):
 
     def select_workspace(self, workspace_id: str) -> None:
         """响应左侧列表切换并显示对应游戏会话，完成后返回空。"""
+        saved = self._unopened.get(workspace_id)
+        if saved is not None and self._session_archive is not None:
+            workspace = self._session_archive.workspace_from_saved(saved)
+            messages = [(item.content, item.role is MessageRole.USER) for item in saved.messages]
+            self.create_session_page(
+                workspace, messages or None, self._session_archive.context_from_saved(saved)
+            )
+            del self._unopened[workspace_id]
+        record = self._sessions_by_workspace_id.get(workspace_id)
+        if record is not None:
+            self.show_session(*record)
+
+    def reveal_chat_message(self, query: str) -> None:
+        if self.current_session is not None:
+            self.panel_tabs.setCurrentIndex(0)
+            self.chat_panel.reveal_message(query)
+
+    def delete_session(self, workspace_id: str) -> None:
+        """确认并删除本地聊天，先写入存档，成功后再移除界面。"""
         record = self._sessions_by_workspace_id.get(workspace_id)
         if record is None:
             return
-        self.show_session(*record)
+        workspace, page = record
+        if (page in (self._agent_page, self._validation_page, self._apply_page)
+                or self._campaign_worker is not None or self._cancelled_worker is not None):
+            self.status_label.setText("请等后台任务结束后再删除游戏会话")
+            return
+        if page.modifier_panel.is_locked:
+            self.status_label.setText("请先取消锁定，再删除游戏会话")
+            return
+        answer = QMessageBox.question(
+            self, "删除游戏会话",
+            f"确定从「我的游戏」删除「{workspace.name}」及其聊天记录吗？此操作无法撤销。\n\n"
+            "游戏文件、存档、备份和修改器文件都会保留。重新添加会建立新会话，不会自动关联旧备份和修改器。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._session_archive is not None:
+            try:
+                self._session_archive.delete_session(workspace_id)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.status_label.setText(f"删除失败，已保留会话：{error}")
+                return
+        active = page is self.current_session
+        self._workspace_ids.pop(self.session_key(workspace))
+        del self._sessions_by_workspace_id[workspace_id]
+        self._agent_sessions.pop(workspace_id, None)
+        self._pack_services.pop(workspace_id, None)
+        if active:
+            self.current_workspace = None
+            self.session_stack.setCurrentWidget(self.empty_page)
+            self.pack_button.setEnabled(False)
+        self.session_stack.removeWidget(page)
+        page.deleteLater()
+        next_id = self.workspace_panel.remove_workspace(workspace_id)
+        if active and next_id:
+            self.select_workspace(next_id)
+        elif active:
+            self.workspace_panel.search.clear()
+            self._arrange_panels()
+        self.status_label.setText(f"已删除「{workspace.name}」的本地会话")
 
     def rename_session(self, workspace_id: str) -> None:
         """打开重命名对话框并同步会话名称和类型，完成后返回空。"""
@@ -699,7 +810,6 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         updated = replace(workspace, name=dialog.selected_name())
-        self._sessions[self.session_key(updated)] = (updated, page)
         self._sessions_by_workspace_id[workspace.id] = (updated, page)
         page.workspace = updated
         page.chat_panel.rename_workspace(updated)
@@ -721,6 +831,7 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("这次要怎么做？")
         box.setText("先确认一次，后面就不用反复说明了")
         box.setInformativeText(
+            "肉鸽游戏的局内货币通常每局重置。想跨局生效，建议优先考虑道具基础价格或角色基础属性。\n\n"
             "做成持久修改器：优先生成可复用条目，写入文件前逐项确认。\n"
             "只改这一次：AI 只改当前数值，不改游戏文件。游戏自身仍可能自动存档。"
         )
@@ -793,7 +904,7 @@ class MainWindow(QMainWindow):
         if page.modifier_panel.current_definition is None:
             page.modifier_panel.show_pending(text)
         page.chat_panel.usage_label.hide()
-        page.chat_panel.set_busy(True, "正在理解目标并查找游戏数据，请稍等……")
+        page.chat_panel.set_busy(True)
         if isinstance(agent_session, GameAgentSession):
             page.chat_panel.show_task_progress(
                 agent_session.task_state.with_input(text, TurnContext(intent))
@@ -923,6 +1034,9 @@ class MainWindow(QMainWindow):
             return
         page.modification_intent = ""
         page.chat_panel.usage_label.hide()
+        page.chat_panel.hide_live_view()
+        page.chat_panel.live_button.hide()
+        page.chat_panel.activity.hide()
         page.save_baseline = None
         page.save_observation = ""
         page.chat_panel.save_compare_action.setText("记录普通对局存档")
@@ -986,8 +1100,10 @@ class MainWindow(QMainWindow):
             return
         text = worker.drain_tokens()
         page = self._agent_page
-        if text and self._page_is_alive(page):
-            page.chat_panel.append_stream(text)
+        if self._page_is_alive(page):
+            page.chat_panel.activity.consume(worker.activity.drain())
+            if text:
+                page.chat_panel.append_stream(text)
         if self._confirming_write:
             return
         request = worker.next_write_prompt()
@@ -997,8 +1113,11 @@ class MainWindow(QMainWindow):
             approved = False
             try:
                 if page is self.current_session:
+                    page.chat_panel.activity.set_notice("等待你确认改动")
                     approved = confirm_write(self, preview)
             finally:
+                if worker is self._agent_worker and self._page_is_alive(page):
+                    page.chat_panel.activity.set_notice("")
                 response.set_result(approved and worker is self._agent_worker)
                 self._confirming_write = False
 
@@ -1054,7 +1173,7 @@ class MainWindow(QMainWindow):
         page = self._agent_page if self._page_is_alive(self._agent_page) else None
         if page is not None:
             page.chat_panel.cancel_stream()
-            page.chat_panel.set_busy(False)
+            page.chat_panel.set_busy(False, "本轮未完成 · 操作记录")
             page.chat_panel.add_message(message, is_user=False)
             if page.modifier_panel.current_definition is None:
                 page.modifier_panel.show_waiting_result("分析没有完成，右侧暂未生成修改器。")
@@ -1082,7 +1201,7 @@ class MainWindow(QMainWindow):
         page = self._agent_page if self._page_is_alive(self._agent_page) else None
         if page is not None:
             page.chat_panel.cancel_stream()
-            page.chat_panel.set_busy(False)
+            page.chat_panel.set_busy(False, "已停止 · 操作记录")
             page.chat_panel.add_message(
                 "已停止本轮分析。已经完成的步骤记下来了，你可以直接接着说。",
                 is_user=False,

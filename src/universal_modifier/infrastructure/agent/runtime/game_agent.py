@@ -95,6 +95,7 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 15.3 走资源路线时：先用 inspect_asset_container 和 read_asset_text 找到承载数值的脚本或数据表，从中挑一段只出现一次的原文，再用 apply_asset_rule 替换。前提是玩家已保存并退出游戏。改完让玩家启动游戏、新开一局用真实玩法验证；玩家想撤销或游戏异常时用 restore_asset_rule 还原。改的如果是“开局值”或静态规则，要明确告诉玩家它不影响当前对局余额。
 15.4 游戏带官方模组接口时，按官方文档写模组文件，用 install_game_mod 装进模组目录，并告诉玩家在游戏里选择模组模式。只卸载本工具装的模组，不碰别人的。很多游戏的模组目录不在安装目录里（例如放在 AppData 的用户数据下），这时按 inspect_game 报告的位置传 location，不要假设一定在安装目录。
 15.5 玩家要的效果是"每一局都能用"时，不要用内存路线承诺：内存地址每局都会变。优先考虑官方模组（每局加载时生效）或存档路线，并把生效时机说清楚。
+15.5.1 肉鸽（Roguelike / Roguelite）游戏先区分每局重置的局内货币和跨局保留的成长货币。不确定时先问重开后余额是否保留。玩家想长期修改每局重置的余额时，先提醒它通常只在本局有效，建议考虑道具基础价格、角色基础属性或开局资源等固定规则，解释生效时机，等玩家选定目标。不要自行换目标、承诺一定能改或反复尝试持久化本局余额。明确只改本局时尊重原目标。
 15.6 界面会注明本次意图："做成持久修改器"或"只改这一次"。必须尊重这个选择：持久时优先走能生成稳定规则的路线（存档、资源、官方模组、指针链），并在结束前如实说明到底是否持久；只改一次时禁止持久写入。持久改动由程序弹窗逐项确认，玩家拒绝后立即停止本轮，不要再次申请。如果实际只能做到单次，而玩家要的是持久，要明确说清差距并给出替代方案。
 16. 存档是 .db 或 .sqlite 文件时，先用 inspect_sqlite 看表结构和可改字段。如果结论是只有二进制字段，直接告诉玩家通用工具改不了，不要尝试。确实有普通数值字段时，按 read_sqlite_field → preview_sqlite_change → apply_sqlite_change 顺序执行，key_column 一般填 rowid，key_value 用真实读到的键值，不能编。
 17. 玩家说“接着上次继续”、对话提示上次的扫描还留着，或你上一轮让玩家改变数值而他已提供新值时，调用 resume_last_scan 获取当前有效的扫描会话。已有新值就用它继续筛选，否则先询问新值。只有确认没有可继续的扫描时才考虑新扫描。
@@ -307,10 +308,13 @@ class GameAgentSession:
         on_token: Callable[[str], None] | None = None,
         *,
         turn_context: TurnContext = TurnContext(),
+        activity_callback: BaseCallbackHandler | None = None,
     ) -> AgentTurnResult:
         """异步执行一轮对话并记录整体异常，返回回复和修改器。"""
         try:
-            return await self._send_internal(user_input, settings, api_key, on_token, turn_context)
+            return await self._send_internal(
+                user_input, settings, api_key, on_token, turn_context, activity_callback
+            )
         except Exception as error:
             self._log_agent_error(error)
             raise
@@ -322,13 +326,17 @@ class GameAgentSession:
         api_key: str,
         on_token: Callable[[str], None] | None = None,
         turn_context: TurnContext = TurnContext(),
+        activity_callback: BaseCallbackHandler | None = None,
     ) -> AgentTurnResult:
         """执行对话主体逻辑，返回用户可读回复和新修改器。"""
         text = user_input.strip()
         if not text:
             raise ValueError("请输入你想修改的内容")
         meter = TurnMeter()
-        config = {"callbacks": [*self._callbacks, meter]}
+        callbacks = [*self._callbacks, meter]
+        if activity_callback is not None:
+            callbacks.append(activity_callback)
+        config = {"callbacks": callbacks}
         existing_ids = {item.id for item in self._toolkit.service.list_modifiers()}
         # 每轮带入的历史条数由用户在模型设置里决定，避免长对话把工具结果挤出窗口。
         limit = max(2, min(settings.context_messages, CONTEXT_MESSAGE_HARD_LIMIT))

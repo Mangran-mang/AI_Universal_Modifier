@@ -13,15 +13,21 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QInputMethodEvent
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon, QInputMethodEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QPushButton
+from shiboken6 import isValid
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
 
 from universal_modifier.application.services.game_selection_service import GameSelectionService
 from universal_modifier.application.services.session_archive_service import GameSessionArchiveService
 from universal_modifier.infrastructure.persistence.sessions.session_repository import JsonSessionArchiveRepository
 from universal_modifier.infrastructure.config.model_settings import MODEL_PRESETS, ModelSettings, ModelSettingsStore
 from universal_modifier.domain.models.game_process import GameProcess
+from universal_modifier.domain.models.conversation import MessageRole
+from universal_modifier.domain.models.session_archive import SessionMessage
+from universal_modifier.domain.models.workspace import GameWorkspace
+from universal_modifier.infrastructure.config.paths import resource_path
 from universal_modifier.domain.models.modifier import (
     EffectStatus,
     ModifierDefinition,
@@ -112,6 +118,7 @@ class FakeAgentSession:
         api_key: str,
         on_token=None,
         turn_context=None,
+        activity_callback=None,
     ) -> AgentTurnResult:
         """返回固定流式回复和修改器，避免测试发起网络请求。"""
         if on_token is not None:
@@ -375,7 +382,7 @@ class DesktopSmokeTest(unittest.TestCase):
                 result = await change.ainvoke(dict(
                     relative_path="test.ini", file_format="ini", selector="gold",
                     expected_current="100", new_value="200",
-                ))
+                ), config=config)
                 replies.append(result)
                 return {"messages": [AIMessage(content=result)]}
 
@@ -395,6 +402,14 @@ class DesktopSmokeTest(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertIsNone(window._agent_worker, (mode, approve, replies, prompt.call_count))
                 self.assertIn("金币 → 200", window.chat_panel.game_tip.text())
+                activity = window.chat_panel.activity
+                self.assertEqual(activity.steps.count(), 1)
+                step = activity.steps.item(0).text()
+                self.assertIn("test.ini", step)
+                self.assertNotIn(str(root), step)
+                self.assertNotIn("gold", step)
+                self.assertEqual("完成" in step, approve and mode == "persistent")
+                self.assertFalse(activity.header.timer.isActive())
                 self.assertEqual(prompt.call_count, int(mode == "persistent"))
                 if prompt.called:
                     preview = prompt.call_args.args[1]
@@ -590,6 +605,226 @@ class DesktopSmokeTest(unittest.TestCase):
         self.assertTrue(window._agent_sessions[workspace.id].new_run_called)
         self.assertIn("新对局", window.status_label.text())
         window.close()
+
+    def _library_window(self, archive):
+        window = MainWindow(
+            self.store, self.service, self.settings, self.api_keys,
+            build_experience_pack_service, fake_agent_factory, session_archive=archive,
+        )
+        self.addCleanup(window.close)
+        return window
+
+    def test_live_animation_uses_a_cached_background_and_reduced_motion(self):
+        from universal_modifier.ui.desktop.theme import FRAME_INTERVAL_MS, application_stylesheet, active_palette
+
+        before = self.app.styleSheet()
+        original_theme = active_palette().name
+        self.addCleanup(self.app.setStyleSheet, before)
+        self.addCleanup(application_stylesheet, original_theme)
+        self.app.setStyleSheet(application_stylesheet("light"))
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        panel.resize(920, 640)
+        panel.show()
+        panel.set_busy(True)
+        QTest.qWait(65)
+        live = panel.live
+        self.assertEqual(live.timer.timerType(), Qt.TimerType.PreciseTimer)
+        self.assertLessEqual(live.timer.interval(), 17)
+        self.assertEqual(live.timer.interval(), FRAME_INTERVAL_MS)
+        self.assertFalse(live._glass.isNull())
+        cached = live._glass.cacheKey()
+        QTest.qWait(65)
+        self.assertEqual(live._glass.cacheKey(), cached)
+        self.app.setStyleSheet(application_stylesheet("dark"))
+        panel.refresh_icons()
+        QTest.qWait(65)
+        self.assertNotEqual(live._glass.cacheKey(), cached)
+        panel.motion_action.setChecked(False)
+        self.assertEqual(live.timer.interval(), 1000)
+        panel.set_busy(False)
+        self.assertFalse(live.timer.isActive())
+        self.assertTrue(live._glass.isNull())
+
+    def test_narrow_chat_wraps_bubbles_in_the_visible_width(self):
+        panel = ChatPanel()
+        self.addCleanup(panel.close)
+        panel.resize(860, 590)
+        panel.show()
+        for is_user in (True, False):
+            panel.add_message("这是一段很长的测试消息。" * 12, is_user)
+        QTest.qWait(40)
+        panel.resize(430, 540)
+        QTest.qWait(60)
+        self.assertLessEqual(panel.message_container.width(), panel.scroll_area.viewport().width())
+        for body in panel.message_container.findChildren(MessageText):
+            self.assertLessEqual(body.document().size().height(), body.viewport().height() + 1)
+
+    def test_orbit_limit_menu_and_theme_share_appearance_settings(self):
+        from universal_modifier.infrastructure.config import theme_store
+
+        path = Path(self.temporary_directory.name) / "appearance.json"
+        with patch.object(theme_store, "_theme_path", return_value=path):
+            self.assertEqual(theme_store.load_orbit_limit(), 7)
+            window = self._library_window(None)
+            window.activate_workspace(self.service.select_directory(self.temporary_directory.name))
+            live = window.chat_panel.live
+            actions = live.orbit_button.menu().actions()
+            self.assertTrue(actions[6].isChecked())
+            actions[2].trigger()
+            self.assertTrue(actions[2].isChecked())
+            self.assertIn("3", live.orbit_button.text())
+            self.assertTrue(theme_store.save_theme("dark"))
+            self.assertEqual(theme_store.load_orbit_limit(), 3)
+            actions[-1].trigger()
+            self.assertEqual(theme_store.load_theme(), "dark")
+            self.assertEqual(theme_store.load_orbit_limit(), 12)
+            self.assertFalse(theme_store.save_orbit_limit(0))
+            path.write_text('{"orbit_limit":true}', encoding="utf8")
+            self.assertEqual(theme_store.load_orbit_limit(), 7)
+
+    def test_live_overlay_sidebar_and_recap(self):
+        from universal_modifier.ui.desktop.activity_feed import ActivityFeed
+        from uuid import uuid4
+
+        window = self._library_window(None)
+        window.activate_workspace(self.service.select_directory(self.temporary_directory.name))
+        window.resize(900, 600)
+        window.show()
+        panel = window.chat_panel
+        panel.set_busy(True)
+        panel.begin_stream()
+        QTest.qWait(55)
+        self.assertTrue(window.workspace_panel.isHidden())
+        self.assertTrue(panel.live.timer.isActive())
+        self.assertTrue(panel.live.isVisible())
+        self.assertTrue(panel.stop_button.isVisible())
+        self.assertLess(panel.live.geometry().bottom(), panel._composer.y())
+        feed = ActivityFeed()
+        key = uuid4()
+        feed.on_tool_start({"name": "read_file_field"}, "", run_id=key)
+        feed.on_tool_end("状态：ok（成功）\n摘要：config.ini 里 price 的当前值是 120", run_id=key)
+        panel.activity.consume(feed.drain())
+        self.assertIn("120", panel.activity.record(0)[4])
+        panel.live.dismiss.click()
+        self.assertTrue(window.workspace_panel.isVisible())
+        self.assertTrue(panel.activity.isVisible())
+        self.assertFalse(panel.live.timer.isActive())
+        panel.live_button.click()
+        panel.finish_stream("已核对。")
+        panel.set_busy(False)
+        self.assertTrue(window.workspace_panel.isVisible())
+        self.assertFalse(panel.live.isVisible())
+        self.assertTrue(panel.live._backdrop.isNull())
+        self.assertTrue(panel.live._glass.isNull())
+        panel.live_button.click()
+        self.assertTrue(panel.live.isVisible())
+        self.assertFalse(panel.live.timer.isActive())
+        panel.live.dismiss.click()
+        window.sidebar_button.click()
+        panel.set_busy(True)
+        panel.set_busy(False, "已取消")
+        self.assertTrue(window.workspace_panel.isHidden())
+        window.sidebar_button.click()
+        panel.set_busy(True)
+        window.sidebar_button.click()
+        window.sidebar_button.click()
+        panel.set_busy(False)
+        self.assertTrue(window.workspace_panel.isHidden())
+        panel.auto_live.setChecked(False)
+        panel.set_busy(True)
+        self.assertFalse(panel.live.isVisible())
+        self.assertTrue(panel.activity.isVisible())
+        panel.set_busy(False)
+
+    def test_game_library_pages_search_and_lazy_restore(self) -> None:
+        root = Path(self.temporary_directory.name)
+        archive = GameSessionArchiveService(JsonSessionArchiveRepository(root))
+        for i in range(23):
+            game = GameWorkspace(f"游戏{i:02d}", None, root / f"Folder-{i:02d}")
+            messages = (SessionMessage(MessageRole.USER, f"测试道具{i:02d}价格"),)
+            if i == 0:
+                messages += (SessionMessage(MessageRole.ASSISTANT, "后续消息"),) * HISTORY_PAGE_SIZE
+            archive.save_session(game, messages, ())
+        window = self._library_window(archive)
+        window.show()
+        self.app.processEvents()
+        panel = window.workspace_panel
+        self.assertEqual(window.session_stack.count(), 2)  # 欢迎页和最近会话
+        self.assertEqual(panel.workspace_count(), 23)
+        self.assertEqual(panel.session_list.count(), 10)
+        initial = window.current_workspace
+        panel.next_button.click()
+        panel.next_button.click()
+        self.assertEqual(panel.session_list.count(), 3)
+        self.assertFalse(panel.next_button.isEnabled())
+        self.assertFalse(panel.delete_button.isEnabled())
+        self.assertIs(window.current_workspace, initial)
+        panel.search.setText("不存在")
+        self.assertTrue(panel.empty_label.isVisible())
+        panel.search.setText("folder-02")
+        self.assertEqual(panel.session_list.count(), 1)
+        panel.search.setText("游戏1")
+        self.assertEqual(panel.session_list.count(), 10)
+        panel.search.setText("道具00")
+        self.assertIn("道具00", panel.session_list.item(0).text())
+        window.sidebar_button.click()
+        self.assertTrue(panel.isHidden())
+        window.focus_game_search()
+        self.assertFalse(panel.isHidden())
+        self.assertEqual(panel.search.text(), "道具00")
+        QTest.keyClick(panel.search, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertEqual(window.current_workspace.name, "游戏00")
+        self.assertEqual(window.chat_panel._history_start, 0)
+        self.assertEqual(window.session_stack.count(), 3)
+        panel.search.clear()
+        self.assertIn("游戏00", panel.session_list.currentItem().text())
+        self.assertFalse(panel.next_button.isEnabled())
+        window.activate_workspace(GameWorkspace("同一目录", None, root / "Folder-03"))
+        self.assertEqual(window.current_workspace.name, "游戏03")
+        self.assertEqual(panel.workspace_count(), 23)
+        icon = QIcon(str(resource_path("assets", "app.ico")))
+        self.assertFalse(window.windowIcon().isNull())
+        self.assertEqual(window.windowIcon().pixmap(32).toImage(), icon.pixmap(32).toImage())
+
+    def test_delete_game_checks_confirmation_and_persistence(self) -> None:
+        root = Path(self.temporary_directory.name)
+        game = root / "game"
+        game.mkdir()
+        save = game / "save.json"
+        save.write_text("{}", encoding="utf8")
+        archive = GameSessionArchiveService(JsonSessionArchiveRepository(root))
+        archive.save_session(GameWorkspace("其他游戏", None, root / "other"), (), ())
+        window = self._library_window(archive)
+        window.activate_workspace(self.service.select_directory(game))
+        panel = window.workspace_panel
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            panel.delete_button.click()
+        self.assertEqual(panel.workspace_count(), 2)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            with patch.object(archive, "delete_session", side_effect=OSError("只读")):
+                panel.delete_button.click()
+                self.assertIn("删除失败", window.status_label.text())
+                self.assertEqual(panel.workspace_count(), 2)
+            panel.search.setText("game")
+            removed = window.current_session
+            panel.delete_button.click()
+            QTest.qWait(10)  # 让 Qt 处理 deleteLater 后再检查页面是否已释放
+            self.assertFalse(isValid(removed))
+            self.assertEqual(window.current_workspace.name, "其他游戏")
+            self.assertEqual(panel.workspace_count(), 1)
+            self.assertEqual(save.read_text(encoding="utf8"), "{}")
+            removed = window.current_session
+            panel.delete_button.click()
+            QTest.qWait(10)  # 让 Qt 处理 deleteLater 后再检查页面是否已释放
+            self.assertFalse(isValid(removed))
+        self.assertIsNone(window.current_session)
+        self.assertIsNone(window.current_workspace)
+        self.assertFalse(window.pack_button.isEnabled())
+        self.assertEqual(panel.workspace_count(), 0)
+        window.close()
+        self.assertEqual(archive.load_sessions(), [])
 
     def test_restores_game_sessions_after_restart(self) -> None:
         """检查重新创建窗口后恢复游戏和聊天记录，并返回空。"""
@@ -912,7 +1147,9 @@ class DesktopSmokeTest(unittest.TestCase):
             window.add_game_workspace(workspace)
         self.assertEqual(window.current_workspace.name, "我的肉鸽存档")
         self.assertFalse(window.chat_panel.game_tip.isHidden())
-        self.assertIn("局内货币数据", window.chat_panel.game_tip.text())
+        self.assertIn("局内货币", window.chat_panel.game_tip.text())
+        self.assertIn("道具基础价格", window.chat_panel.game_tip.text())
+        self.assertIn("角色基础属性", window.chat_panel.game_tip.text())
         self.assertIn("我开了新一局", window.chat_panel.new_run_button.text())
 
         with patch(

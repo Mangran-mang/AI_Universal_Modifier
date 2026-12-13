@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodScope
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
+from universal_modifier.ui.desktop.theme import active_palette
 
 
 class PackListWorker(QThread):
@@ -143,7 +144,7 @@ class ExperiencePackDialog(QDialog):
             steps = "".join(f"<li>{escape(step)}</li>" for step in record.steps)
             evidence = f"<p><b>验证记录</b>　{escape(record.evidence)}</p>" if record.evidence else ""
             sections.append(
-                f'<p style="color:#61666d">{scope}　·　{source}</p>'
+                f'<p style="color:{active_palette().text_secondary}">{scope}　·　{source}</p>'
                 f'<h3>{escape(record.task)}</h3><p>{escape(record.why_success)}</p>'
                 f'<ol>{steps}</ol>{evidence}'
             )

@@ -17,7 +17,6 @@ from universal_modifier.domain.models.session_archive import (
 
 _FILE_LOCK = threading.Lock()
 SCHEMA_VERSION = 1
-MAX_SESSIONS = 100
 
 
 class JsonSessionArchiveRepository:
@@ -39,49 +38,50 @@ class JsonSessionArchiveRepository:
             except (KeyError, TypeError, ValueError):
                 continue
         sessions.sort(key=lambda item: item.updated_at, reverse=True)
-        return sessions[:MAX_SESSIONS]
+        return sessions
 
     def save(self, session: SavedGameSession) -> None:
         """新增或覆盖一个会话，保存后返回空。"""
         with _FILE_LOCK:
-            data = self._load_document()
+            data = self._load_document(for_write=True)
             existing = [
                 item
                 for item in data.get("sessions", [])
-                if item.get("workspace_id") != session.workspace_id
+                if not isinstance(item, dict) or item.get("workspace_id") != session.workspace_id
             ]
             existing.append(self._session_to_dict(session))
-            existing.sort(key=lambda item: str(item.get("updated_at", "")), reverse=True)
             data = {
                 "version": SCHEMA_VERSION,
-                "sessions": existing[:MAX_SESSIONS],
+                "sessions": existing,
             }
             self._atomic_write(data)
 
     def delete(self, workspace_id: str) -> None:
         """删除指定会话，完成后返回空。"""
         with _FILE_LOCK:
-            data = self._load_document()
+            data = self._load_document(for_write=True)
             data["sessions"] = [
                 item
                 for item in data.get("sessions", [])
-                if item.get("workspace_id") != workspace_id
+                if not isinstance(item, dict) or item.get("workspace_id") != workspace_id
             ]
             self._atomic_write(data)
 
-    def _load_document(self) -> dict:
-        """读取存档文档，文件不存在或损坏时返回空结构。"""
-        if not self._path.exists():
-            return {"version": SCHEMA_VERSION, "sessions": []}
+    def _load_document(self, *, for_write: bool = False) -> dict:
+        """损坏的存档可按空列表展示，但不能用空列表覆盖原始文件。"""
+        empty = {"version": SCHEMA_VERSION, "sessions": []}
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or int(data.get("version", 0)) != SCHEMA_VERSION:
-                return {"version": SCHEMA_VERSION, "sessions": []}
-            if not isinstance(data.get("sessions"), list):
-                return {"version": SCHEMA_VERSION, "sessions": []}
+            if (not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION
+                    or not isinstance(data.get("sessions"), list)):
+                raise ValueError("会话记录格式或版本不支持")
             return data
-        except (OSError, ValueError, TypeError):
-            return {"version": SCHEMA_VERSION, "sessions": []}
+        except FileNotFoundError:
+            return empty
+        except (OSError, ValueError) as error:
+            if for_write:
+                raise OSError("无法读取会话记录，已保留原文件") from error
+            return empty
 
     def _session_to_dict(self, session: SavedGameSession) -> dict:
         """把会话模型转换为可写入 JSON 的字典，返回字典。"""

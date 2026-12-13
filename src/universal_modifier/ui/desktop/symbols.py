@@ -4,14 +4,22 @@
 颜色默认跟随当前主题，也允许调用方显式指定。
 """
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
+from universal_modifier.infrastructure.config.paths import resource_path
 from universal_modifier.ui.desktop.theme import active_palette
+
+
+def application_icon() -> QIcon:
+    """与打包程序共用同一份多尺寸图标。"""
+    return QIcon(str(resource_path("assets", "app.ico")))
 
 
 def symbol(name: str, size: int, color: str | None = None) -> QPixmap:
     """绘制指定名称的图标，返回按两倍像素密度生成的位图。"""
+    if name == "app":
+        return application_icon().pixmap(QSize(size, size), 2.0)
     palette = active_palette()
     stroke = color or palette.text_secondary
     pixmap = QPixmap(size * 2, size * 2)
@@ -30,8 +38,19 @@ def symbol(name: str, size: int, color: str | None = None) -> QPixmap:
     painter.setPen(pen)
     painter.setBrush(Qt.BrushStyle.NoBrush)
 
-    if name == "app":
-        _draw_app(painter)
+    if name == "sidebar":
+        painter.drawRoundedRect(QRectF(3, 4, 18, 16), 2.5, 2.5)
+        painter.drawLine(QPointF(9, 4), QPointF(9, 20))
+    elif name in ("previous", "next"):
+        x, end = (15, 9) if name == "previous" else (9, 15)
+        painter.drawLine(QPointF(x, 6), QPointF(end, 12))
+        painter.drawLine(QPointF(end, 12), QPointF(x, 18))
+    elif name == "trash":
+        painter.drawLine(QPointF(4, 6), QPointF(20, 6))
+        painter.drawLine(QPointF(9, 3), QPointF(15, 3))
+        painter.drawRoundedRect(QRectF(6, 6, 12, 15), 2, 2)
+        for x in (10, 14):
+            painter.drawLine(QPointF(x, 10), QPointF(x, 17))
     elif name == "sliders":
         for y, x in ((8, 9), (16, 15)):
             painter.drawLine(QPointF(4.8, y), QPointF(x - 2.2, y))
@@ -194,23 +213,3 @@ def symbol(name: str, size: int, color: str | None = None) -> QPixmap:
         painter.drawLine(QPointF(12, 3.5), QPointF(12, 11.5))
     painter.end()
     return pixmap
-
-
-def _draw_app(painter: QPainter) -> None:
-    """绘制应用图标：渐变圆角方块加两条滑杆，画完后返回空。"""
-    gradient = QLinearGradient(4, 0, 18, 24)
-    gradient.setColorAt(0, QColor("#53adff"))
-    gradient.setColorAt(1, QColor("#0062d9"))
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(gradient)
-    painter.drawRoundedRect(QRectF(0.4, 0.4, 23.2, 23.2), 6, 6)
-    pen = painter.pen()
-    pen.setColor(QColor("white"))
-    pen.setStyle(Qt.PenStyle.SolidLine)
-    pen.setWidthF(1.9)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    for y, x in ((8, 9), (16, 15)):
-        painter.drawLine(QPointF(4.8, y), QPointF(x - 2.2, y))
-        painter.drawEllipse(QPointF(x, y), 2.2, 2.2)
-        painter.drawLine(QPointF(x + 2.2, y), QPointF(19.2, y))
