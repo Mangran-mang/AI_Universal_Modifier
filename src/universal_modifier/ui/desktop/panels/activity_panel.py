@@ -21,6 +21,7 @@ _RESULTS = {
     ToolStatus.OK: ("完成", "success"),
     ToolStatus.NEED_OBSERVATION: ("待观察", "warning"),
     ToolStatus.AMBIGUOUS: ("待核对", "warning"),
+    ToolStatus.NO_PERSISTENT_RULE: ("不可复用", "warning"),
     ToolStatus.STALE_CONTEXT: ("状态已变", "warning"),
     ToolStatus.UNSUPPORTED: ("不支持", "warning"),
     ToolStatus.INVALID_INPUT: ("参数无效", "warning"),

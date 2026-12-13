@@ -11,6 +11,7 @@ from langchain_core.tools import BaseTool, tool
 from universal_modifier.application.services.diagnostic_service import DiagnosticService
 from universal_modifier.application.services.experience_pack_service import ExperiencePackService
 from universal_modifier.application.services.game_tool_service import GameToolService
+from universal_modifier.application.services.modification_mode import persistent_required
 from universal_modifier.application.services.tool_budget import ToolBudget
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodScope
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
@@ -140,6 +141,8 @@ def scan_next_step(session: ScanSession) -> str:
     if len(session.candidates) > MAX_REFINEMENT_CANDIDATES:
         return "请让玩家照常花费或获得这个数值，改变之后告诉我现在是多少"
     if len(session.candidates) == 1:
+        if persistent_required():
+            return "可用 create_modifier 检查能否保存可复用规则。尚未验证持久性，不能只改当前数值"
         return "仅剩一个候选，可以用 create_modifier 生成试用项；然后让玩家检查游戏内效果"
     return "请让玩家改变一次这个数值，用新的当前值调用 refine_scan 继续筛选"
 
@@ -345,8 +348,13 @@ def create_game_tools(
                 "「普通对局 · 开局金币」，保存退出游戏后应用并新开普通对局即可生效。"
             )
         lines.append("")
-        lines.append("可选路线（不排序，由你结合玩家目标判断）：")
-        for index, option in enumerate(catalogue.options, start=1):
+        options = catalogue.options
+        if persistent_required():
+            lines.append("持久模式。先检查与原目标匹配的可复用方案，通用扫描必须生成可重启验证的规则。")
+            options = sorted(options, key=lambda item: item.route is ModificationRoute.MEMORY_SCAN)
+        else:
+            lines.append("可选路线（不排序，由你结合玩家目标判断）：")
+        for index, option in enumerate(options, start=1):
             state = "可用" if option.available else "暂不可用"
             lines.append(f"{index}. {option.label}｜{state}｜把握 {option.confidence}")
             for reason in option.reasons:
@@ -991,6 +999,8 @@ def create_game_tools(
         return format_tool_status(
             ToolStatus.OK,
             format_modifier(definition),
+            "已保存可重启验证的规则，提示玩家先在右侧试用。两次独立重启验证前不能称为持久可用"
+            if persistent_required() else
             "告诉玩家在右侧输入想要的新数值并点击应用；不要自动调用 apply_modifier",
         )
 
@@ -1037,7 +1047,7 @@ def create_game_tools(
             return error_message(error)
         return format_tool_status(
             ToolStatus.OK,
-            result.message,
+            f"{result.message} 当前可用范围：{result.modifier.persistence_text()}",
             "把可用范围如实告诉玩家，不要说成永久可用",
         )
 

@@ -15,8 +15,10 @@ from universal_modifier.infrastructure.config.model_settings import (
     CONTEXT_MESSAGE_HARD_LIMIT,
     ModelSettings,
 )
-from universal_modifier.domain.models.modifier import ModifierDefinition
+from universal_modifier.application.services.modification_mode import modification_mode
+from universal_modifier.domain.models.modifier import ModifierDefinition, PersistenceStatus
 from universal_modifier.domain.models.session_archive import MAX_CONTEXT_MESSAGE_CHARS
+from universal_modifier.domain.models.tool_outcome import ToolStatus
 from universal_modifier.domain.models.task_state import (
     MAX_QUESTION_CHARS,
     MAX_TRACE_ENTRIES,
@@ -96,7 +98,7 @@ SYSTEM_PROMPT = """你是“AI 万能修改器”里的制作助手，服务对�
 15.4 游戏带官方模组接口时，按官方文档写模组文件，用 install_game_mod 装进模组目录，并告诉玩家在游戏里选择模组模式。只卸载本工具装的模组，不碰别人的。很多游戏的模组目录不在安装目录里（例如放在 AppData 的用户数据下），这时按 inspect_game 报告的位置传 location，不要假设一定在安装目录。
 15.5 玩家要的效果是"每一局都能用"时，不要用内存路线承诺：内存地址每局都会变。优先考虑官方模组（每局加载时生效）或存档路线，并把生效时机说清楚。
 15.5.1 肉鸽（Roguelike / Roguelite）游戏先区分每局重置的局内货币和跨局保留的成长货币。不确定时先问重开后余额是否保留。玩家想长期修改每局重置的余额时，先提醒它通常只在本局有效，建议考虑道具基础价格、角色基础属性或开局资源等固定规则，解释生效时机，等玩家选定目标。不要自行换目标、承诺一定能改或反复尝试持久化本局余额。明确只改本局时尊重原目标。
-15.6 界面会注明本次意图："做成持久修改器"或"只改这一次"。必须尊重这个选择：持久时优先走能生成稳定规则的路线（存档、资源、官方模组、指针链），并在结束前如实说明到底是否持久；只改一次时禁止持久写入。持久改动由程序弹窗逐项确认，玩家拒绝后立即停止本轮，不要再次申请。如果实际只能做到单次，而玩家要的是持久，要明确说清差距并给出替代方案。
+15.6 界面会注明本次意图。做成持久修改器时，禁止退回单次修改或引导使用临时条目。仅定位到当前值不算完成。no_persistent_rule 表示这项无法复用，继续检查同一目标的其他规则、存档、资源或官方模组，说明实际生效范围。只改一次时禁止持久写入。持久改动由程序弹窗逐项确认，玩家拒绝后立即停止本轮，不要再次申请。
 16. 存档是 .db 或 .sqlite 文件时，先用 inspect_sqlite 看表结构和可改字段。如果结论是只有二进制字段，直接告诉玩家通用工具改不了，不要尝试。确实有普通数值字段时，按 read_sqlite_field → preview_sqlite_change → apply_sqlite_change 顺序执行，key_column 一般填 rowid，key_value 用真实读到的键值，不能编。
 17. 玩家说“接着上次继续”、对话提示上次的扫描还留着，或你上一轮让玩家改变数值而他已提供新值时，调用 resume_last_scan 获取当前有效的扫描会话。已有新值就用它继续筛选，否则先询问新值。只有确认没有可继续的扫描时才考虑新扫描。
 18. 玩家只能“照常玩，然后告诉我现在是多少”。任何情况下都不要要求玩家把游戏里的数值调整成某个特定数字，也不要一次问多个数值。每轮只需要一个信息：现在显示的是多少。
@@ -312,9 +314,12 @@ class GameAgentSession:
     ) -> AgentTurnResult:
         """异步执行一轮对话并记录整体异常，返回回复和修改器。"""
         try:
-            return await self._send_internal(
-                user_input, settings, api_key, on_token, turn_context, activity_callback
-            )
+            if not turn_context.intent:
+                turn_context = replace(turn_context, intent=self.task_state.intent)
+            with modification_mode(turn_context.intent):
+                return await self._send_internal(
+                    user_input, settings, api_key, on_token, turn_context, activity_callback
+                )
         except Exception as error:
             self._log_agent_error(error)
             raise
@@ -337,7 +342,7 @@ class GameAgentSession:
         if activity_callback is not None:
             callbacks.append(activity_callback)
         config = {"callbacks": callbacks}
-        existing_ids = {item.id for item in self._toolkit.service.list_modifiers()}
+        existing = {item.id: item for item in self._toolkit.service.list_modifiers()}
         # 每轮带入的历史条数由用户在模型设置里决定，避免长对话把工具结果挤出窗口。
         limit = max(2, min(settings.context_messages, CONTEXT_MESSAGE_HARD_LIMIT))
         state = self.task_state
@@ -385,13 +390,32 @@ class GameAgentSession:
                 else list(input_messages)
             )
             reply = self._final_reply(result_messages)
-        new_modifiers = [
-            item
-            for item in self._toolkit.service.list_modifiers()
-            if item.id not in existing_ids
-        ]
+        saved = self._toolkit.service.list_modifiers()
+        new_modifiers = [item for item in saved if item.id not in existing]
         new_modifiers.sort(key=lambda item: item.created_at, reverse=True)
-        new_modifier = new_modifiers[0] if new_modifiers else None
+        # AI 也可以直接验证旧条目。验证推进后把新状态同步到右侧徽章。
+        validated = next((
+            item for item in saved if item.id in existing
+            and item.validation_runs > existing[item.id].validation_runs
+        ), None)
+        if turn_context.intent == "persistent" and new_modifiers:
+            new_modifiers = [
+                item for item in new_modifiers
+                if item.persistence_status not in (PersistenceStatus.TEMPORARY, PersistenceStatus.EXPIRED)
+            ]
+            if not new_modifiers:
+                reply = "本轮没有生成可跨重启复用的修改器。已保留持久模式，请继续核对其他可用方案。"
+            elif new_modifiers[0].persistence_status is PersistenceStatus.CANDIDATE:
+                reply += (
+                    "\n\n已保存待验证规则。请先在右侧试用并确认效果，再分别重启游戏两次，"
+                    "每次点击「重启后验证并恢复」核对当时的画面数值。"
+                )
+        elif turn_context.intent == "persistent" and not validated and any(
+            entry.status == ToolStatus.NO_PERSISTENT_RULE
+            for entry in tool_trace_from_messages(result_messages)
+        ):
+            reply += "\n\n本轮没有新增可复用的修改器，已阻止临时修改。"
+        new_modifier = new_modifiers[0] if new_modifiers else validated
         self._history.extend((
             HumanMessage(content=text[:MAX_CONTEXT_MESSAGE_CHARS]),
             AIMessage(content=reply[:MAX_CONTEXT_MESSAGE_CHARS]),

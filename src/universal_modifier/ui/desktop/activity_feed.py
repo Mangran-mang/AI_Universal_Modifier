@@ -157,8 +157,9 @@ class ActivityFeed(BaseCallbackHandler):
 
     run_inline = True
 
-    def __init__(self) -> None:
+    def __init__(self, publish=None) -> None:
         self._events: SimpleQueue[ActivityEvent] = SimpleQueue()
+        self.publish = publish or self._events.put
         self._tools: dict[UUID, str] = {}
 
     def on_tool_start(self, serialized, input_str, *, run_id, inputs=None, **kwargs):
@@ -169,7 +170,7 @@ class ActivityFeed(BaseCallbackHandler):
         if name in _FILE_TOOLS and isinstance(inputs, dict):
             paths = tuple(path for key in ("relative_path", "container", "entry")
                           if (path := _display_path(inputs.get(key))))
-        self._events.put(ActivityEvent(run_id, monotonic(), title=title, paths=paths))
+        self.publish(ActivityEvent(run_id, monotonic(), title=title, paths=paths))
 
     def on_tool_end(self, output, *, run_id, **kwargs):
         text = getattr(output, "content", output)
@@ -191,11 +192,11 @@ class ActivityFeed(BaseCallbackHandler):
             if len(lines) >= 2 and lines[1].startswith("摘要："):
                 paths = _result_paths(name, lines)
                 detail = _observation(name, lines, paths)
-        self._events.put(ActivityEvent(run_id, monotonic(), status=status, detail=detail, paths=paths))
+        self.publish(ActivityEvent(run_id, monotonic(), status=status, detail=detail, paths=paths))
 
     def on_tool_error(self, error, *, run_id, **kwargs):
         self._tools.pop(run_id, None)
-        self._events.put(ActivityEvent(run_id, monotonic(), status=ToolStatus.INTERNAL_ERROR))
+        self.publish(ActivityEvent(run_id, monotonic(), status=ToolStatus.INTERNAL_ERROR))
 
     def drain(self) -> list[ActivityEvent]:
         batch = []

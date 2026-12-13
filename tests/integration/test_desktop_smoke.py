@@ -363,6 +363,28 @@ class DesktopSmokeTest(unittest.TestCase):
         QTimer.singleShot(0, lambda: self.app.activeModalWidget().accept())
         self.assertTrue(confirm_write(parent, preview))
 
+    def test_persistent_request_reopens_single_mode_choice(self):
+        from PySide6.QtCore import QTimer
+
+        window = MainWindow(self.store, self.service, self.settings, self.api_keys,
+                            build_experience_pack_service, fake_agent_factory)
+        self.addCleanup(window.close)
+        window.activate_workspace(self.service.select_directory(self.temporary_directory.name))
+        page = window.current_session
+        page.modification_intent = "single"
+        self.assertEqual(window._ensure_modification_intent(page, "现在是 100"), "single")
+        QTimer.singleShot(0, lambda: self.app.activeModalWidget().reject())
+        self.assertIsNone(window._ensure_modification_intent(page, "我想做持久化修改器"))
+        self.assertEqual(page.modification_intent, "single")
+
+        def choose_persistent():
+            buttons = self.app.activeModalWidget().buttons()
+            next(button for button in buttons if button.text() == "做成持久修改器").click()
+
+        QTimer.singleShot(0, choose_persistent)
+        self.assertEqual(window._ensure_modification_intent(page, "我想做持久化修改器"), "persistent")
+        self.assertEqual(page.modification_intent, "persistent")
+
     def test_desktop_write_approval_round_trip(self) -> None:
         from universal_modifier.bootstrap.tool_container import build_game_toolkit
         from universal_modifier.infrastructure.agent.runtime.game_agent import GameAgentSession

@@ -18,21 +18,26 @@ from universal_modifier.domain.models.modifier import ModifierScalar
 from universal_modifier.domain.ports.modifier import ModifierValidationResult
 from universal_modifier.ui.desktop.activity_feed import ActivityFeed
 from universal_modifier.ui.desktop.async_runtime import AsyncTaskRunner
+from universal_modifier.ui.desktop.backend_client import BackendSession
 from universal_modifier.infrastructure.game.files.meme_mayhem_campaign import set_campaign_gold
 
 
 class CampaignGoldWorker(QThread):
     """在后台生成、复核或还原普通对局的资源包。"""
 
-    def __init__(self, game: Path, amount: int | None, parent) -> None:
+    def __init__(self, game: Path, amount: int | None, parent, backend=None) -> None:
         super().__init__(parent)
         self.game = game
+        self.backend = backend
         self.amount = amount
         self.message = ""
 
     def run(self) -> None:
         try:
-            set_campaign_gold(self.game, self.amount)
+            if self.backend:
+                self.backend.call("campaign", None, self.game, self.amount)
+            else:
+                set_campaign_gold(self.game, self.amount)
         except Exception as error:
             self.message = f"资源未更新：{error}"
         else:
@@ -85,7 +90,7 @@ class AgentChatWorker(QThread):
 
     def __init__(
         self,
-        session: GameAgentSession,
+        session: GameAgentSession | BackendSession,
         user_input: str,
         settings: ModelSettings,
         api_key: str,
@@ -135,10 +140,11 @@ class AgentChatWorker(QThread):
 
     async def _send(self) -> AgentTurnResult:
         with write_confirmation(self._request_write):
+            options = {"stop": self._stop_requested} if isinstance(self._session, BackendSession) else {}
             return await self._session.send(
                 self._user_input, self._settings, self._api_key,
                 on_token=self.collect_token, turn_context=self._turn_context,
-                activity_callback=self.activity,
+                activity_callback=self.activity, **options,
             )
 
     def run(self) -> None:
@@ -147,7 +153,7 @@ class AgentChatWorker(QThread):
             future = self._async_runner.submit(self._send())
             # 先挂上句柄再检查停止标记，避免「点停止」和「刚提交」之间漏掉取消。
             self._future = future
-            if self._stop_requested.is_set():
+            if self._stop_requested.is_set() and not isinstance(self._session, BackendSession):
                 future.cancel()
             result: AgentTurnResult = future.result()
         except (CancelledError, asyncio.CancelledError):
@@ -174,7 +180,8 @@ class AgentChatWorker(QThread):
         self._prompts_closed.set()
         self._stop_requested.set()
         future = self._future
-        if future is not None:
+        # 跨进程取消需要等待后台回执，不能提前销毁本轮的确认和事件缓冲。
+        if future is not None and not isinstance(self._session, BackendSession):
             future.cancel()
 
     def collect_token(self, text: str) -> None:
@@ -202,7 +209,7 @@ class ModifierApplyWorker(QThread):
 
     def __init__(
         self,
-        service: GameToolService,
+        service: GameToolService | BackendSession,
         modifier_id: str,
         values: dict[str, ModifierScalar],
         intent: str,
@@ -244,7 +251,7 @@ class ModifierValidationWorker(QThread):
 
     def __init__(
         self,
-        service: GameToolService,
+        service: GameToolService | BackendSession,
         modifier_id: str,
         current_values: dict[str, ModifierScalar],
         async_runner: AsyncTaskRunner,

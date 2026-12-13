@@ -132,6 +132,57 @@ class ActivityPanelTest(unittest.TestCase):
             self.assertEqual({int(pos * 8) for pos in positions}, set(range(8)))
             self.assertTrue(all(0 <= pos < 1 for pos in positions))
 
+    def test_slow_frames_reduce_load_without_losing_queued_paths(self):
+        from universal_modifier.ui.desktop.panels.live_analysis import LiveAnalysis
+
+        view = LiveAnalysis(self.panel, None)
+        self.addCleanup(view.close)
+        view.start("游戏")
+        view.set_orbit_limit(7)
+        paths = tuple(f"Data/{'a' * 70}{i}.ini" for i in range(7))
+        self.panel.orbit.add(paths)
+        self.assertEqual(len(view._rings(180, 0, 0)), 7)
+        for _ in range(6):
+            view._adjust_frame_budget(24, 7)
+        self.assertEqual(len(view._rings(180, 0.2, 0.2)), 3)
+        for _ in range(45):
+            view._adjust_frame_budget(8, 3)
+        self.assertEqual(len(view._rings(180, 0.9, 0.9)), 4)
+        self.assertEqual([key[0][0] for key in view._labels], list(paths[:4]))
+        view.start("新任务")
+        self.assertFalse(view._reduced)
+        self.assertEqual(len(view._rings(180, 1, 1)), 7)
+
+    def test_live_orbits_reuse_glyphs_and_tick_only_dynamic_regions(self):
+        from unittest.mock import patch
+        from PySide6.QtCore import QPoint
+        from universal_modifier.ui.desktop.panels.live_analysis import LiveAnalysis, _glyph
+
+        view = LiveAnalysis(self.panel, None)
+        self.addCleanup(view.close)
+        view.resize(1120, 780)
+        view.start("游戏")
+        key = uuid4()
+        self.feed.on_tool_start({"name": "list_config_files"}, "", run_id=key)
+        lines = "".join(f"\n- Data/游戏配置/角色属性/配置列表{i}.json（5 字节）" for i in range(60))
+        self.feed.on_tool_end("状态：ok\n摘要：文件" + lines, run_id=key)
+        self.panel.consume(self.feed.drain())
+        view.show()
+        self.app.processEvents()
+        self.assertGreater(len(view._labels), 1)
+        self.assertGreater(_glyph.cache_info().hits, 0)
+        misses = _glyph.cache_info().misses
+        with patch.object(view, "update") as update:
+            view._tick()
+            dirty = update.call_args.args[0]
+            self.assertTrue(dirty.contains(QPoint(240, 370)))
+            self.assertFalse(dirty.contains(QPoint(820, 180)))
+        view.grab()
+        self.assertEqual(_glyph.cache_info().misses, misses)
+        view.hide()
+        self.assertFalse(view.timer.isActive())
+        self.assertFalse(view._labels)
+
     def test_hidden_motion_cancel_and_fresh_turn(self):
         panel = self.panel
         self.assertTrue(panel.header.timer.isActive())

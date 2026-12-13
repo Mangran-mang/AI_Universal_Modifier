@@ -9,6 +9,7 @@ class ToolStatus(StrEnum):
     OK = "ok"
     NEED_OBSERVATION = "need_observation"
     AMBIGUOUS = "ambiguous"
+    NO_PERSISTENT_RULE = "no_persistent_rule"
     STALE_CONTEXT = "stale_context"
     UNSUPPORTED = "unsupported"
     INVALID_INPUT = "invalid_input"
@@ -21,6 +22,7 @@ STATUS_LABELS: dict[ToolStatus, str] = {
     ToolStatus.OK: "成功",
     ToolStatus.NEED_OBSERVATION: "需要玩家观察游戏画面",
     ToolStatus.AMBIGUOUS: "候选不唯一",
+    ToolStatus.NO_PERSISTENT_RULE: "当前条目没有可复用规则",
     ToolStatus.STALE_CONTEXT: "游戏或对局已经变化",
     ToolStatus.UNSUPPORTED: "当前没有可用的修改路线",
     ToolStatus.INVALID_INPUT: "输入不合法",

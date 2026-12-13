@@ -18,9 +18,7 @@ from universal_modifier.infrastructure.config.model_settings import (
 from universal_modifier.infrastructure.persistence.audit.jsonl_write_audit import JsonlWriteAuditLog
 from universal_modifier.infrastructure.persistence.sessions.session_repository import JsonSessionArchiveRepository
 from universal_modifier.infrastructure.game.locator.process_explorer import PsutilProcessExplorer
-from universal_modifier.bootstrap.agent_container import build_game_agent_session
-from universal_modifier.bootstrap.experience_pack_container import build_experience_pack_service
-from universal_modifier.bootstrap.tool_container import build_modifier_service
+from universal_modifier.ui.desktop.backend_client import ProcessBackend
 from universal_modifier.infrastructure.config.theme_store import load_theme
 from universal_modifier.ui.desktop.dialogs.model_dialog import ModelSettingsDialog
 from universal_modifier.ui.desktop.main_window import MainWindow
@@ -93,20 +91,24 @@ def main() -> int:
         JsonSessionArchiveRepository(data_root)
     )
     write_audit = JsonlWriteAuditLog(data_root / "日志" / "写入审计.jsonl")
-    window = MainWindow(
-        store,
-        selection_service,
-        settings,
-        api_key_store,
-        build_experience_pack_service,
-        build_game_agent_session,
-        session_archive=session_archive,
-        modifier_service_factory=build_modifier_service,
-        write_manifest_reader=lambda: write_audit.read_recent(500, files_only=True),
-        data_directory_text=str(data_root),
-    )
-    window.show()
-    return app.exec()
+    backend = ProcessBackend(data_root)
+    try:
+        window = MainWindow(
+            store,
+            selection_service,
+            settings,
+            api_key_store,
+            backend.packs,
+            backend.session,
+            session_archive=session_archive,
+            backend=backend,
+            write_manifest_reader=lambda: write_audit.read_recent(500, files_only=True),
+            data_directory_text=str(data_root),
+        )
+        window.show()
+        return app.exec()
+    finally:
+        backend.shutdown()
 
 
 if __name__ == "__main__":

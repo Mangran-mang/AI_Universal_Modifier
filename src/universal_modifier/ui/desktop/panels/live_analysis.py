@@ -1,13 +1,14 @@
 """聊天区的透明分析实况。只读本轮操作列表，不触发工具或额外模型请求。"""
 
 from bisect import bisect_left
-from math import atan2, ceil, cos, degrees, hypot, sin, tau
+from functools import lru_cache
+from math import ceil, cos, hypot, sin, tau
 from time import monotonic
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QActionGroup, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QRadialGradient, QShortcut,
+    QActionGroup, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker,
+    QPen, QPixmap, QRadialGradient, QRegion, QShortcut, QTransform,
 )
 from PySide6.QtWidgets import QMenu, QPushButton, QWidget
 
@@ -56,7 +57,7 @@ def _halo(p, x, y, radius, color, strength):
     p.drawRect(QRectF(x - radius, y - radius, radius * 2, radius * 2))
 
 
-def _orb(p, center, radius, t, pulse, rings):
+def _orb(p, center, radius, t, pulse, rings, *, reduced=False):
     """以局部坐标绘制旋转点阵球与事件脉冲。"""
     live = live_palette()
     p.save()
@@ -93,11 +94,12 @@ def _orb(p, center, radius, t, pulse, rings):
     p.rotate(-21)
     for row in range(-10, 11):
         lat = row * 0.14
-        count = round(52 * cos(lat))
+        cl, sl = cos(lat), sin(lat)
+        count = round((28 if reduced else 52) * cl)
         for i in range(count):
             angle = tau * i / count + t * 1.55 + lat * 0.28
             r = 84 + 3 * sin(angle * 4 + 3 * t + lat * 5)
-            x, y, z = r * cos(lat) * cos(angle), r * sin(lat), r * cos(lat) * sin(angle)
+            x, y, z = r * cl * cos(angle), r * sl, r * cl * sin(angle)
             depth = min(3, max(0, int(2 + (z * 0.94 - y * 0.34) / 43)))
             layers[depth].append(QPointF(x, y * 0.94 + z * 0.34))
     for index, tint in enumerate(live.points):
@@ -128,6 +130,23 @@ def _arc_lengths():
 _LENGTHS = _arc_lengths()
 
 
+def _orbit_poses():
+    """等弧长采样位置和单位切线，所有轨道共享，避免逐帧逐字求解。"""
+    poses = []
+    for step in range(4096):
+        length = step * _LENGTHS[-1] / 4096
+        i = max(1, bisect_left(_LENGTHS, length))
+        mix = (length - _LENGTHS[i - 1]) / (_LENGTHS[i] - _LENGTHS[i - 1])
+        a = (i - 1 + mix) * tau / _SAMPLES
+        x, y = sin(a), cos(a)
+        norm = hypot(y, _ASPECT * x)
+        poses.append((x, _ASPECT * y, y / norm, -_ASPECT * x / norm))
+    return poses
+
+
+_POSES = _orbit_poses()
+
+
 def _ring_text(font, paths, perimeter):
     """多条路径首尾相接。单条或末圈较短时重复填满余下的弧长。"""
     metrics = QFontMetricsF(font)
@@ -152,11 +171,27 @@ def _ring_text(font, paths, perimeter):
     offset = 0
     for char, advance in zip(text, widths):
         if not char.isspace():
-            glyph = QPainterPath()
-            glyph.addText(QPointF(-advance / 2, font.pixelSize() * 0.33), font, char)
-            glyphs.append((glyph, (offset + advance / 2) * scale / perimeter))
+            glyphs.append((_glyph(font, char, advance), (offset + advance / 2) * scale / perimeter))
         offset += advance
     return glyphs, min(1.08, scale)
+
+
+@lru_cache(maxsize=512)
+def _glyph(font, char, advance):
+    """相同字号的轨道共用矢量轮廓，路径切换时只为新字符排版。"""
+    size = font.pixelSize()
+    glyph = QPainterPath()
+    glyph.addText(QPointF(-advance / 2, size * 0.33), font, char)
+    return glyph
+
+
+@lru_cache(maxsize=8)
+def _front_band(rx, size):
+    path = QPainterPath()
+    ry = rx * _ASPECT
+    path.arcMoveTo(QRectF(-rx, -ry, rx * 2, ry * 2), 0)
+    path.arcTo(QRectF(-rx, -ry, rx * 2, ry * 2), 0, -180)
+    return QPainterPathStroker(QPen(Qt.GlobalColor.black, size * 1.25)).createStroke(path)
 
 
 def _draw_rings(p, center, rings, *, front):
@@ -167,15 +202,12 @@ def _draw_rings(p, center, rings, *, front):
     for rx, tilt, color, size, glyphs, scale, phase, opacity in reversed(rings):
         p.save()
         p.rotate(tilt)
-        ry = rx * _ASPECT
         p.setOpacity(opacity if front else opacity * (0.62 if len(rings) <= 2 else 0.4))
         if front:
-            p.setBrush(Qt.BrushStyle.NoBrush)
             ink = QColor(live_palette().glass[1])
             ink.setAlpha(196)
-            p.setPen(QPen(ink, size * 1.25))
-            p.drawArc(QRectF(-rx, -ry, rx * 2, ry * 2), 0, -180 * 16)
-            p.setPen(Qt.PenStyle.NoPen)
+            p.fillPath(_front_band(rx, size), ink)
+        base = p.worldTransform()
         p.setBrush(color)
         if opacity < 0.6 and p.device().devicePixelRatioF() >= 1.5:
             p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -183,17 +215,10 @@ def _draw_rings(p, center, rings, *, front):
             pos = (fraction - phase) % 1
             if (pos < 0.25 or pos >= 0.75) != front:
                 continue
-            length = pos * _LENGTHS[-1]
-            i = max(1, bisect_left(_LENGTHS, length))
-            mix = (length - _LENGTHS[i - 1]) / (_LENGTHS[i] - _LENGTHS[i - 1])
-            a = (i - 1 + mix) * tau / _SAMPLES
-            x, y = sin(a), cos(a)
-            p.save()
-            p.translate(rx * x, ry * y)
-            p.rotate(degrees(atan2(-_ASPECT * x, y)))
-            p.scale(scale, 1)
+            x, y, c, s = _POSES[int(pos * len(_POSES)) % len(_POSES)]
+            transform = QTransform(c * scale, s * scale, -s, c, rx * x, rx * y)
+            p.setWorldTransform(transform * base)
             p.drawPath(glyph)
-            p.restore()
         p.restore()
     p.restore()
 
@@ -220,7 +245,7 @@ class LiveAnalysis(QWidget):
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(FRAME_INTERVAL_MS)
-        self.timer.timeout.connect(self.update)
+        self.timer.timeout.connect(self._tick)
         self._labels = {}
         self.orbit_button = QPushButton(self)
         self.orbit_button.setObjectName("LiveDismiss")
@@ -247,12 +272,50 @@ class LiveAnalysis(QWidget):
         activity.changed.connect(self._changed)
         self.hide()
 
+    def _tick(self):
+        """定时器只刷新动态区域。步骤、滚动、尺寸或主题变化仍完整重绘。"""
+        w, h = self.width(), self.height()
+        center, radius, top, bottom, left = self._layout(w, h)
+        margin = ceil(radius + 20)
+        area = QRegion(QRectF(center.x() - margin, center.y() - margin,
+                              2 * margin, 2 * margin).toAlignedRect())
+        area |= QRegion(10, 14, 32, 32)
+        area |= QRegion(w - (307 if w >= 410 else 191), 12, 90, 36)
+        area |= QRegion(34, bottom + 25, w - 68, h - bottom - 43)
+        area |= QRegion(left, top + 35, 28 if self.activity.steps.count() else 220, bottom - top - 35)
+        self.update(area)
+
+    def _reset_frame_budget(self):
+        self._lane_budget = MAX_ORBIT_LIMIT
+        self._reduced = False
+        self._slow_frames = self._fast_frames = 0
+
+    def _adjust_frame_budget(self, elapsed_ms, lanes):
+        """连续超时才降负载，留足余量再渐进恢复。未播完的路径由 PathOrbit 排队。"""
+        slow = elapsed_ms > FRAME_INTERVAL_MS
+        fast = elapsed_ms < FRAME_INTERVAL_MS * 0.7
+        self._slow_frames = self._slow_frames + 1 if slow else 0
+        self._fast_frames = self._fast_frames + 1 if fast else 0
+        if self._slow_frames >= 3:
+            self._slow_frames = 0
+            if not self._reduced:
+                self._reduced = True
+            elif lanes > 1:
+                self._lane_budget = max(1, lanes // 2)
+        elif self._fast_frames >= 45:
+            self._fast_frames = 0
+            if self._lane_budget < self._orbit_limit:
+                self._lane_budget += 1
+            else:
+                self._reduced = False
+
     def _choose_limit(self, value: int):
         if value != self._orbit_limit:
             self.set_orbit_limit(value)
             self.orbit_limit_changed.emit(value)
 
     def set_orbit_limit(self, value: int):
+        self._reset_frame_budget()
         self._orbit_limit = min(MAX_ORBIT_LIMIT, max(1, value))
         self.orbit_button.setText(f"轨道上限  {self._orbit_limit}  ")
         self.orbit_button.menu().actions()[self._orbit_limit - 1].setChecked(True)
@@ -277,6 +340,7 @@ class LiveAnalysis(QWidget):
         self._cache_key = None
 
     def start(self, game: str):
+        self._reset_frame_budget()
         self._game = game
         self._labels.clear()
         self._start = self._last_event = monotonic()
@@ -395,7 +459,9 @@ class LiveAnalysis(QWidget):
         self._cache_background(center, r)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         p.drawPixmap(0, 0, self._glass)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         live_color = live_palette().signal if self._live else live_palette().orbit
         _halo(p, 26, 30, 10 + (sin(t * 3) * 3 if moving else 0), live_color, 160)
         p.setBrush(QColor(live_color))
@@ -409,11 +475,13 @@ class LiveAnalysis(QWidget):
               19, live_color, _RIGHT, mono=True)
 
         rings = self._rings(r, now if moving else self._last_event, t if moving else 0)
-        _orb(p, center, r, t if moving else 0, pulse, rings)
+        _orb(p, center, r, t if moving else 0, pulse, rings, reduced=moving and self._reduced)
         _draw_rings(p, center, rings, front=True)
-        self._draw_records(p, left, top, w - left - 20, bottom - top, t if moving else 0)
+        self._draw_records(p, left, top, w - left - 20, bottom - top, t if moving else 0, event.region())
         self._draw_summary(p, w, h, bottom, now)
         p.end()
+        if moving:
+            self._adjust_frame_budget((monotonic() - now) * 1000, len(rings))
 
     def _rings(self, radius, now, t):
         size = min(16, max(11, round(radius * 0.078)))
@@ -425,7 +493,10 @@ class LiveAnalysis(QWidget):
         rx = radius * 0.96
         perimeter = rx * _LENGTHS[-1]
         columns = int(perimeter / QFontMetricsF(font).horizontalAdvance("0") * 0.96)
-        rows = self.activity.orbit.frame(now, min(capacity, self._orbit_limit), columns)
+        limit = min(capacity, self._orbit_limit)
+        if self._motion and self._live:
+            limit = min(limit, self._lane_budget)
+        rows = self.activity.orbit.frame(now, limit, columns)
         if not rows:
             rows = [(0, (self.activity.header.text().partition("  ·  ")[0],))]
         labels, rings = {}, []
@@ -440,7 +511,7 @@ class LiveAnalysis(QWidget):
         self._labels = labels
         return rings
 
-    def _draw_records(self, p, x, y, width, height, t):
+    def _draw_records(self, p, x, y, width, height, t, dirty):
         count = self.activity.steps.count()
         self._capacity = max(1, int((height - 38) / 57))
         self._offset = min(self._offset, max(0, count - self._capacity))
@@ -474,6 +545,9 @@ class LiveAnalysis(QWidget):
                 _halo(p, x + 14, y + 16, 10 + 2 * sin(t * 4), tint, 170)
             p.setBrush(QColor(tint))
             p.drawEllipse(QPointF(x + 14, y + 16), 3.6, 3.6)
+            if not dirty.intersects(QRect(x + 28, int(y), max(1, width - 28), ceil(row_h) + 1)):
+                y += row_h
+                continue
             _text(p, QRectF(x + 28, y + 2, width - 108, 28), label, 14, bold=True)
             _text(p, QRectF(x + width - 76, y + 2, 65, 28), status, 12, tint, _RIGHT)
             if row_h > 44:

@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping
 
+from universal_modifier.application.services.modification_mode import persistent_required
 from universal_modifier.application.services.write_confirmation import WritePreview, require_confirmation
 from universal_modifier.application.services.file_modifier_service import (
     FileModifierService,
@@ -686,6 +687,14 @@ class GameToolService:
             and locator_candidates
             and all(candidate.locators for candidate in locator_candidates)
         )
+        if persistent_required() and not has_complete_rules:
+            reason = "无法确认游戏启动身份" if not process_key else "没有找到可跨重启复用的定位规则"
+            raise ToolError(
+                ToolStatus.NO_PERSISTENT_RULE,
+                f"{reason}，未生成临时修改器",
+                "保持持久模式，不要重复提交同一候选。检查同一目标的存档、资源或官方模组路线，"
+                "没有合适路线时如实说明原因。",
+            )
         adapter_note = "" if has_complete_rules else self._adapter_note(status)
         binding = ModifierBinding(
             field_key=key,
@@ -1469,6 +1478,14 @@ class GameToolService:
             raise ValueError("找不到这个修改器")
         if definition.workspace_id != self.workspace.id:
             raise ValueError("这个修改器不属于当前游戏")
+        if persistent_required() and definition.persistence_status in (
+            PersistenceStatus.TEMPORARY, PersistenceStatus.EXPIRED,
+        ):
+            raise ToolError(
+                ToolStatus.NO_PERSISTENT_RULE,
+                "持久模式不能应用临时或已失效的修改器，未写入",
+                "选择可复用的规则或继续评估其他持久路线，不要降为单次修改",
+            )
         if definition.effect_status is EffectStatus.INEFFECTIVE:
             raise ValueError("这个候选已确认无效果，请重新定位")
         if any(

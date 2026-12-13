@@ -24,6 +24,7 @@ from universal_modifier.application.services.experience_pack_service import Expe
 from universal_modifier.domain.models.experience import ExperienceRecord, MethodScope
 from universal_modifier.domain.models.experience_pack import ExperiencePackSummary
 from universal_modifier.ui.desktop.theme import active_palette
+from universal_modifier.ui.desktop.backend_client import BackendPacks
 
 
 class PackListWorker(QThread):
@@ -33,14 +34,29 @@ class PackListWorker(QThread):
     lessons_loaded = Signal(object)
     lessons_failed = Signal(str)
     failed = Signal(str)
+    imported = Signal(object)
+    directory = Signal(object)
 
-    def __init__(self, service: ExperiencePackService, parent=None) -> None:
+    def __init__(self, service: ExperiencePackService | BackendPacks, parent=None, *, action=None) -> None:
         """保存经验包服务，初始化线程后返回空。"""
         super().__init__(parent)
         self._service = service
+        self._action = action
 
     def run(self) -> None:
         """读取经验包并发送结果，结束后返回空。"""
+        if self._action:
+            name, *args = self._action
+            try:
+                if name == "toggle":
+                    self._service.set_enabled(*args)
+                elif name == "import":
+                    self.imported.emit(self._service.import_pack(*args))
+                elif name == "directory":
+                    self.directory.emit(self._service.pack_directory())
+            except (ValueError, RuntimeError, OSError) as error:
+                self.failed.emit(str(error))
+                return
         try:
             self.lessons_loaded.emit(self._service.local_lessons())
         except (ValueError, RuntimeError, OSError) as error:
@@ -58,7 +74,7 @@ class ExperiencePackDialog(QDialog):
 
     def __init__(
         self,
-        service: ExperiencePackService,
+        service: ExperiencePackService | BackendPacks,
         game_name: str,
         parent: QWidget | None = None,
     ) -> None:
@@ -150,7 +166,7 @@ class ExperiencePackDialog(QDialog):
             )
         self.lesson_reader.setHtml("<hr>".join(sections) or "<p>当前还没有可用经验。</p>")
 
-    def refresh_packs(self) -> None:
+    def refresh_packs(self, *, action=None) -> None:
         """在后台重新读取经验包并刷新列表，完成后返回空。"""
         if self._load_worker is not None and self._load_worker.isRunning():
             return
@@ -159,7 +175,9 @@ class ExperiencePackDialog(QDialog):
         self.open_folder_button.setEnabled(False)
         self.refresh_button.setEnabled(False)
         self.toggle_button.setEnabled(False)
-        worker = PackListWorker(self._service, self)
+        worker = PackListWorker(self._service, self, action=action)
+        worker.directory.connect(self._show_directory)
+        worker.imported.connect(self._imported)
         worker.lessons_loaded.connect(self.display_lessons)
         worker.lessons_failed.connect(self.lesson_reader.setPlainText)
         worker.completed.connect(self.display_packs)
@@ -242,13 +260,7 @@ class ExperiencePackDialog(QDialog):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        try:
-            self._service.set_enabled(summary.pack_id, turning_on)
-        except (ValueError, RuntimeError, OSError) as error:
-            QMessageBox.warning(self, "操作失败", str(error))
-            return
-        self.status_label.setText("经验包状态已更新。")
-        self.refresh_packs()
+        self.refresh_packs(action=("toggle", summary.pack_id, turning_on))
 
     def import_pack(self) -> None:
         """选择并导入与当前游戏匹配的经验包，完成后返回空。"""
@@ -260,29 +272,26 @@ class ExperiencePackDialog(QDialog):
         )
         if not file_path:
             return
-        try:
-            imported_path = self._service.import_pack(file_path)
-        except (ValueError, RuntimeError, OSError) as error:
-            QMessageBox.warning(self, "导入失败", str(error))
-            return
+        self.refresh_packs(action=("import", file_path))
+
+    def _imported(self, imported_path):
         QMessageBox.information(
             self,
             "导入成功",
             f"经验包已保存到：\n{imported_path}\n\n它默认处于停用状态，请确认来源后手动启用。",
         )
-        self.refresh_packs()
 
     def open_pack_folder(self) -> None:
         """在资源管理器中打开当前游戏经验包目录，完成后返回空。"""
-        try:
-            directory = self._service.pack_directory()
-        except (ValueError, RuntimeError, OSError) as error:
-            QMessageBox.warning(self, "无法打开目录", str(error))
-            return
+        self.refresh_packs(action=("directory",))
+
+    def _show_directory(self, directory):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(directory))))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """等待后台读取结束后关闭窗口，完成后返回空。"""
         if self._load_worker is not None and self._load_worker.isRunning():
-            self._load_worker.wait(3000)
+            event.ignore()
+            self._load_worker.finished.connect(self.close)
+            return
         event.accept()

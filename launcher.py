@@ -156,4 +156,8 @@ def run() -> int:
 
 
 if __name__ == "__main__":
+    # PyInstaller 的子进程必须在初始化日志和 Qt 之前进入 multiprocessing。
+    from multiprocessing import freeze_support
+
+    freeze_support()
     raise SystemExit(run())

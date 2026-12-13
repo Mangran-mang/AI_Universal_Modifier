@@ -4,8 +4,16 @@ import tempfile
 import unittest
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+from langchain_core.messages import AIMessage
 
 from universal_modifier.application.services.game_tool_service import GameToolService
+from universal_modifier.application.services.modification_mode import modification_mode
+from universal_modifier.domain.models.task_state import TurnContext
+from universal_modifier.infrastructure.agent.runtime.game_agent import GameAgentSession
+from universal_modifier.infrastructure.agent.tools.game_tools import create_game_tools
+from universal_modifier.infrastructure.config.model_settings import MODEL_PRESETS, ModelSettings
 from universal_modifier.domain.models.locator import (
     AobLocator,
     LocatorCandidate,
@@ -171,9 +179,81 @@ class PersistentModifierFlowTest(unittest.IsolatedAsyncioTestCase):
         session = self.service.scan_value("int32", "100")
         return self.service.create_modifier(session.id, "gold", "金币")
 
+    async def test_agent_cannot_fall_back_to_temporary_or_apply_an_old_one(self):
+        self.locators.build_locators = lambda *_: ()
+        scan = self.service.scan_value("int32", "100")
+        tools = create_game_tools(self.service)
+        by_name = {tool.name: tool for tool in tools}
+        args = dict(session_id=scan.id, field_key="gold", label="金币")
+        settings = ModelSettings.from_preset(MODEL_PRESETS[0])
+
+        class Agent:
+            async def ainvoke(self, payload, config):
+                result = await by_name["create_modifier"].ainvoke(args, config=config)
+                return {"messages": [AIMessage(content=result)]}
+
+        toolkit = SimpleNamespace(service=self.service, tools=tools)
+        session = GameAgentSession(toolkit, agent_builder=lambda *_: Agent())
+        first = await session.send("做成持久修改器", settings, "test", turn_context=TurnContext("persistent"))
+        self.assertIn("no_persistent_rule", first.reply)
+        self.assertIn("未生成临时修改器", first.reply)
+        self.assertIsNone(first.modifier)
+        self.assertEqual(self.service.list_modifiers(), [])
+        followup = await session.send("继续", settings, "test")
+        self.assertIsNone(followup.modifier)
+        self.assertEqual(self.service.list_modifiers(), [])
+        single = await session.send("只改这一次", settings, "test", turn_context=TurnContext("single"))
+        self.assertIs(single.modifier.persistence_status, PersistenceStatus.TEMPORARY)
+        with modification_mode("persistent"):
+            result = await by_name["apply_modifier"].ainvoke(dict(
+                modifier_id=single.modifier.id, values_json='{"gold": 999}',
+                intent="single", success_reason="",
+            ))
+        self.assertIn("未写入", result)
+        self.assertEqual(self.memory.values[0x2000], 100)
+
+    async def test_agent_returns_saved_rule_and_refreshes_after_validation(self):
+        scan = self.service.scan_value("int32", "100")
+        tools = create_game_tools(self.service)
+        by_name = {tool.name: tool for tool in tools}
+        settings = ModelSettings.from_preset(MODEL_PRESETS[0])
+        toolkit = SimpleNamespace(service=self.service, tools=tools)
+
+        class Agent:
+            async def ainvoke(self, payload, config):
+                saved = toolkit.service.list_modifiers()
+                if saved:
+                    result = await by_name["validate_persistent_modifier"].ainvoke(dict(
+                        modifier_id=saved[0].id, current_values_json='{"gold": 100}',
+                    ), config=config)
+                else:
+                    result = await by_name["create_modifier"].ainvoke(dict(
+                        session_id=scan.id, field_key="gold", label="金币",
+                    ), config=config)
+                return {"messages": [AIMessage(content=result)]}
+
+        session = GameAgentSession(toolkit, agent_builder=lambda *_: Agent())
+        first = await session.send("做成持久修改器", settings, "test", turn_context=TurnContext("persistent"))
+        self.assertIs(first.modifier.persistence_status, PersistenceStatus.CANDIDATE)
+        self.assertIn("重启后验证并恢复", first.reply)
+        for i in (1, 2):
+            self.runtime.restart(5000 + i, 2000.0 + i)
+            result = await session.send("重启了，现在是100", settings, "test")
+            self.assertEqual(result.modifier.id, first.modifier.id)
+            self.assertEqual(result.modifier.validation_runs, i)
+        self.assertIn("持久可用", result.reply)
+
+    def test_missing_identity_rejects_persistent_save_and_mode_is_scoped(self):
+        self.runtime.sha256 = ""
+        with modification_mode("persistent"), self.assertRaisesRegex(ValueError, "启动身份"):
+            self.create_candidate()
+        self.assertEqual(self.service.list_modifiers(), [])
+        self.assertIs(self.create_candidate().persistence_status, PersistenceStatus.TEMPORARY)
+
     async def test_candidate_is_saved_and_can_be_validated_twice(self) -> None:
         """检查候选跨进程不直接写入、两次独立进程后变为持久可用。"""
-        modifier = self.create_candidate()
+        with modification_mode("persistent"):
+            modifier = self.create_candidate()
         self.assertIs(modifier.persistence_status, PersistenceStatus.CANDIDATE)
         reopened = JsonModifierRepository(self.root / "修改器", self.workspace)
         loaded = reopened.get(modifier.id)

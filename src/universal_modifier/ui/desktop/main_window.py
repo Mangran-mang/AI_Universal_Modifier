@@ -1,5 +1,6 @@
 """AI 万能修改器主窗口，按游戏管理独立会话。"""
 
+import asyncio
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -68,6 +69,7 @@ from universal_modifier.ui.desktop.dialogs.backup_dialog import BackupDialog
 from universal_modifier.domain.ports.modifier import ModificationResult, ModifierValidationResult
 from universal_modifier.infrastructure.agent.runtime.game_agent import AgentTurnResult, GameAgentSession
 from universal_modifier.ui.desktop.async_runtime import AsyncTaskRunner
+from universal_modifier.ui.desktop.backend_client import BackendPacks, BackendSession, ProcessBackend
 from universal_modifier.ui.desktop.dialogs.experience_pack_dialog import ExperiencePackDialog
 from universal_modifier.ui.desktop.dialogs.model_dialog import ModelSettingsDialog
 from universal_modifier.ui.desktop.dialogs.process_dialog import ProcessDialog
@@ -101,16 +103,20 @@ class MainWindow(QMainWindow):
         selection_service: GameSelectionService,
         settings: ModelSettings,
         api_key_store: ApiKeyStore,
-        pack_service_factory: Callable[[GameWorkspace], ExperiencePackService],
-        agent_session_factory: Callable[[GameWorkspace], GameAgentSession],
+        pack_service_factory: Callable[[GameWorkspace], ExperiencePackService | BackendPacks],
+        agent_session_factory: Callable[[GameWorkspace], GameAgentSession | BackendSession],
         parent: QWidget | None = None,
         session_archive: GameSessionArchiveService | None = None,
         modifier_service_factory: Callable[[GameWorkspace], GameToolService] | None = None,
         write_manifest_reader: Callable[[], Sequence[WriteManifestEntry]] | None = None,
         data_directory_text: str = "",
+        backend: ProcessBackend | None = None,
     ) -> None:
         """构建游戏会话容器并连接交互信号，初始化后返回空。"""
         super().__init__(parent)
+        self._backend = backend
+        self._page_jobs = set()
+        self._closing = False
         self._settings_store = settings_store
         self._selection_service = selection_service
         self._settings = settings
@@ -126,8 +132,8 @@ class MainWindow(QMainWindow):
         self._workspace_ids: dict[str, str] = {}
         self._unopened: dict[str, SavedGameSession] = {}
         self._sessions_by_workspace_id: dict[str, tuple[GameWorkspace, GameSessionPage]] = {}
-        self._pack_services: dict[str, ExperiencePackService] = {}
-        self._agent_sessions: dict[str, GameAgentSession] = {}
+        self._pack_services: dict[str, ExperiencePackService | BackendPacks] = {}
+        self._agent_sessions: dict[str, GameAgentSession | BackendSession] = {}
         self._agent_worker: AgentChatWorker | None = None
         # 已请求停止、但工具线程还在收尾的上一轮，等它退出才允许开新一轮。
         self._cancelled_worker: AgentChatWorker | None = None
@@ -511,11 +517,13 @@ class MainWindow(QMainWindow):
     def compare_game_saves(self, page: GameSessionPage) -> None:
         """按玩家操作对照普通对局保存前后的本地文件。"""
         action = page.chat_panel.save_compare_action
-        try:
-            current = read_save_fingerprints(user_data_directory())
-        except (ValueError, OSError) as error:
-            message = f"存档对照未完成：{error}"
-        else:
+
+        def finish(message):
+            page.chat_panel.add_message(message, is_user=False)
+            page.chat_panel.scroll_to_bottom()
+            self.save_session_page(page)
+
+        def compared(current):
             baseline = page.save_baseline
             if baseline is None:
                 page.save_baseline = current
@@ -542,9 +550,14 @@ class MainWindow(QMainWindow):
                 else:
                     page.save_observation = "两次读取的存档内容相同"
                     message = page.save_observation + "。等下一个自动保存点，可再次点击对照。"
-        page.chat_panel.add_message(message, is_user=False)
-        page.chat_panel.scroll_to_bottom()
-        self.save_session_page(page)
+            finish(message)
+
+        def read():
+            if self._backend is not None:
+                return self._backend.call("saves", None)
+            return read_save_fingerprints(user_data_directory())
+
+        self._page_action(page, read, compared, lambda error: finish(f"存档对照未完成：{error}"))
 
     def prepare_campaign_gold(self, page: GameSessionPage, amount: int | None) -> None:
         if self._campaign_worker is not None:
@@ -557,7 +570,7 @@ class MainWindow(QMainWindow):
             return
         panel.gold_mod_card.setEnabled(False)
         panel.gold_mod_help.setText("正在核对游戏资源……")
-        worker = CampaignGoldWorker(page.workspace.directory, amount, self)
+        worker = CampaignGoldWorker(page.workspace.directory, amount, self, self._backend)
         self._campaign_worker = worker
 
         def finished() -> None:
@@ -579,27 +592,75 @@ class MainWindow(QMainWindow):
             f"将金币训练角色的局内金币下限设为 {amount:,}。",
         )):
             return
-        try:
-            require_campaign_closed(page.workspace.directory)
-            install_gold_mod(page.workspace.directory, amount)
-        except (OSError, RuntimeError, ValueError) as error:
-            panel.gold_mod_help.setText(f"生成失败：{error}")
-            return
-        panel.gold_mod_help.setText(
-            f"已生成，金币下限 {amount:,}。请启动游戏。"
-            "然后选择「玩MOD」→「金币训练」开局。"
+        workspace = page.workspace
+
+        def install():
+            if self._backend is not None:
+                return self._backend.call("gold_mod", workspace, amount)
+            require_campaign_closed(workspace.directory)
+            install_gold_mod(workspace.directory, amount)
+
+        self._page_action(
+            page, install,
+            lambda _: panel.gold_mod_help.setText(
+                f"已生成，金币下限 {amount:,}。请启动游戏。"
+                "然后选择「玩MOD」→「金币训练」开局。"
+            ),
+            lambda error: panel.gold_mod_help.setText(f"生成失败：{error}"),
         )
 
-    def _workspace_service(self, page: GameSessionPage) -> GameToolService:
+    def _page_action(self, page, work, done, failed):
+        """后台往返期间允许其他页面和动画运行，回调只在 Qt 主线程执行。"""
+        if self._backend is None:
+            try:
+                done(work())
+            except (OSError, RuntimeError, ValueError) as error:
+                failed(error)
+            return
+        if page in self._page_jobs:
+            return
+        self._page_jobs.add(page)
+        page.setEnabled(False)
+        future = self._async_runner.submit(asyncio.to_thread(work))
+
+        def poll():
+            if not future.done():
+                QTimer.singleShot(25, self, poll)
+                return
+            self._page_jobs.discard(page)
+            if not self._page_is_alive(page):
+                return
+            page.setEnabled(True)
+            try:
+                result = future.result()
+            except Exception as error:
+                failed(error)
+            else:
+                done(result)
+
+        QTimer.singleShot(0, self, poll)
+
+    @staticmethod
+    def _session_service(session):
+        return session if isinstance(session, BackendSession) else session.toolkit.service
+
+    def _workspace_service(self, page: GameSessionPage) -> GameToolService | BackendSession:
         session = self._agent_sessions.get(page.workspace.id)
         if session is not None:
-            return session.toolkit.service
+            return self._session_service(session)
         if self._modifier_service_factory is None:
             raise ValueError("当前会话未配置本地修改器服务")
         return self._modifier_service_factory(page.workspace)
 
     def load_persisted_modifier(self, page: GameSessionPage) -> None:
-        if self._modifier_service_factory is not None:
+        if self._backend is not None:
+            session = self._agent_session_factory(page.workspace)
+            session.restore_visible_history([
+                (message.content, message.role is MessageRole.USER)
+                for message in page.context_messages
+            ])
+            self._agent_sessions[page.workspace.id] = session
+        if self._backend is not None or self._modifier_service_factory is not None:
             self.manage_modifier(page, "load")
 
     def manage_modifier(self, page: GameSessionPage, action: str, key: str = "") -> None:
@@ -613,36 +674,54 @@ class MainWindow(QMainWindow):
             return
         if action == "select" and old and key == old.id:
             return
+        if action in ("rename", "delete"):
+            panel.unlock()
+        name = ""
+        if action == "rename" and old:
+            name, ok = QInputDialog.getText(self, "重命名修改器", "新名称", text=old.name)
+            if not ok:
+                return
+            key = old.id
+        elif action == "delete" and old:
+            if QMessageBox.question(
+                self, "删除修改器", f"确定删除「{old.name}」？只删除本地定义，游戏中的改动会保留。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            key = old.id
+
         try:
-            if action in ("rename", "delete"):
-                panel.unlock()
             service = self._workspace_service(page)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.status_label.setText(f"修改器操作失败：{error}")
+            return
+
+        def load():
+            if isinstance(service, BackendSession):
+                return service, *service.library(action, key, name)
             if action == "rename" and old:
-                name, ok = QInputDialog.getText(self, "重命名修改器", "新名称", text=old.name)
-                if not ok:
-                    return
                 service.rename_modifier(old.id, name)
-                key = old.id
             elif action == "delete" and old:
-                if QMessageBox.question(
-                    self, "删除修改器", f"确定删除「{old.name}」？只删除本地定义，游戏中的改动会保留。",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                ) != QMessageBox.StandardButton.Yes:
-                    return
-                panel.unlock()
                 service.delete_modifier(old.id)
             items = service.list_modifiers()
+            try:
+                status = service.game_status() if items else None
+            except (OSError, RuntimeError, ValueError):
+                status = None
+            return service, items, status
+
+        def loaded(result):
+            service, items, status = result
+            if action == "load" and isinstance(service, BackendSession):
+                page.chat_panel.show_task_progress(service.task_state)
+                self._append_resume_hint(page, service)
             if not items:
                 panel.show_empty()
                 return
             selected = next((item for item in items if item.id == key), None)
             if selected is None:
                 selected = max(items, key=lambda item: item.created_at)
-            try:
-                status = service.game_status()
-            except (OSError, RuntimeError, ValueError):
-                status = None
             if (status and status.running and status.executable_sha256 and selected.executable_sha256
                     and status.executable_sha256.casefold() != selected.executable_sha256.casefold()):
                 selected = replace(selected, persistence_status=PersistenceStatus.EXPIRED)
@@ -653,10 +732,13 @@ class MainWindow(QMainWindow):
             pending = getattr(service, "pending_effect_check_id", None)
             if callable(pending):
                 panel.show_effect_check(pending(selected.id))
-        except (OSError, RuntimeError, ValueError) as error:
+
+        def failed(error):
             if old:
                 panel.selector.setCurrentIndex(panel.selector.findData(old.id))
             self.status_label.setText(f"修改器操作失败：{error}")
+
+        self._page_action(page, load, loaded, failed)
 
     def activate_workspace(self, workspace: GameWorkspace) -> None:
         """打开游戏已有会话或新建独立会话，完成后返回空。"""
@@ -701,7 +783,7 @@ class MainWindow(QMainWindow):
     def save_session_page(self, page: GameSessionPage) -> None:
         """保存一个游戏会话的当前聊天记录，完成后返回空。"""
         session = self._agent_sessions.get(page.workspace.id)
-        if isinstance(session, GameAgentSession):
+        if isinstance(session, (GameAgentSession, BackendSession)):
             page.chat_panel.show_task_progress(session.task_state)
         messages = self.session_messages(page)
         self.workspace_panel.update_history(page.workspace.id, tuple(item.content for item in messages))
@@ -755,7 +837,7 @@ class MainWindow(QMainWindow):
         if record is None:
             return
         workspace, page = record
-        if (page in (self._agent_page, self._validation_page, self._apply_page)
+        if (page in self._page_jobs or page in (self._agent_page, self._validation_page, self._apply_page)
                 or self._campaign_worker is not None or self._cancelled_worker is not None):
             self.status_label.setText("请等后台任务结束后再删除游戏会话")
             return
@@ -781,6 +863,8 @@ class MainWindow(QMainWindow):
         self._workspace_ids.pop(self.session_key(workspace))
         del self._sessions_by_workspace_id[workspace_id]
         self._agent_sessions.pop(workspace_id, None)
+        if self._backend is not None:
+            self._async_runner.submit(asyncio.to_thread(self._backend.call, "release", workspace))
         self._pack_services.pop(workspace_id, None)
         if active:
             self.current_workspace = None
@@ -819,11 +903,16 @@ class MainWindow(QMainWindow):
             self.show_session(updated, page)
         self.save_session_page(page)
 
-    def _ensure_modification_intent(self, page: GameSessionPage) -> str | None:
+    def _ensure_modification_intent(self, page: GameSessionPage, text: str = "") -> str | None:
         """第一次修改前问玩家要持久还是单次，返回选择或空值表示取消。"""
-        if page.modification_intent:
+        # 旧任务的单次选择不能静默覆盖新的持久要求。只重新展示选择，
+        # 聊天内容本身不能授权修改游戏文件。
+        review = page.modification_intent == "single" and any(
+            phrase in text for phrase in ("持久", "永久", "长期保留", "重启后还能用", "跨局生效")
+        )
+        if page.modification_intent and not review:
             return page.modification_intent
-        if os.environ.get("QT_QPA_PLATFORM", "") == "offscreen":
+        if not review and os.environ.get("QT_QPA_PLATFORM", "") == "offscreen":
             # 离屏运行（自动化测试、无界面环境）时不做交互，按持久化处理
             page.modification_intent = "persistent"
             return page.modification_intent
@@ -832,7 +921,7 @@ class MainWindow(QMainWindow):
         box.setText("先确认一次，后面就不用反复说明了")
         box.setInformativeText(
             "肉鸽游戏的局内货币通常每局重置。想跨局生效，建议优先考虑道具基础价格或角色基础属性。\n\n"
-            "做成持久修改器：优先生成可复用条目，写入文件前逐项确认。\n"
+            "做成持久修改器：只生成可复用规则，不会退回单次修改。写入文件前逐项确认。\n"
             "只改这一次：AI 只改当前数值，不改游戏文件。游戏自身仍可能自动存档。"
         )
         persistent = box.addButton("做成持久修改器", QMessageBox.ButtonRole.AcceptRole)
@@ -855,7 +944,7 @@ class MainWindow(QMainWindow):
         if page is None or workspace is None:
             self.status_label.setText("请先从左侧添加并选择游戏")
             return
-        if page is self._validation_page or (page is self._apply_page and not self._apply_quiet):
+        if page in self._page_jobs or page is self._validation_page or (page is self._apply_page and not self._apply_quiet):
             page.chat_panel.add_message("修改器仍在处理，请等操作完成后再发。", is_user=False)
             return
         if self._agent_worker is not None:
@@ -896,7 +985,7 @@ class MainWindow(QMainWindow):
         state = getattr(agent_session, "task_state", None)
         if not page.modification_intent and state and state.intent in ("persistent", "single"):
             page.modification_intent = state.intent
-        intent = self._ensure_modification_intent(page)
+        intent = self._ensure_modification_intent(page, text)
         if intent is None:
             self.status_label.setText("已取消本次修改")
             return
@@ -905,7 +994,7 @@ class MainWindow(QMainWindow):
             page.modifier_panel.show_pending(text)
         page.chat_panel.usage_label.hide()
         page.chat_panel.set_busy(True)
-        if isinstance(agent_session, GameAgentSession):
+        if isinstance(agent_session, (GameAgentSession, BackendSession)):
             page.chat_panel.show_task_progress(
                 agent_session.task_state.with_input(text, TurnContext(intent))
             )
@@ -945,15 +1034,14 @@ class MainWindow(QMainWindow):
     def _append_resume_hint(
         self,
         page: GameSessionPage,
-        agent_session: GameAgentSession,
+        agent_session: GameAgentSession | BackendSession,
     ) -> None:
         """把上次没做完的扫描提示补进对话和 AI 记忆，完成后返回空。
 
         这条提示必须同时进入界面、页面存档和 Agent 历史。只显示在界面上时，
         模型下一轮根本不知道上次的扫描还在，只能重新扫一遍。
         """
-        toolkit = getattr(agent_session, "toolkit", None)
-        service = getattr(toolkit, "service", None)
+        service = self._session_service(agent_session)
         reader = getattr(service, "latest_scan_summary", None)
         if not callable(reader):
             return
@@ -995,10 +1083,19 @@ class MainWindow(QMainWindow):
             if session is None:
                 session = self._agent_session_factory(page.workspace)
                 self._agent_sessions[page.workspace.id] = session
+            if isinstance(session, BackendSession):
+                self._page_action(
+                    page, lambda: session.reset("reset"), lambda _: self._memory_cleared(page),
+                    lambda error: self.status_label.setText(f"无法重置对话：{error}"),
+                )
+                return
             session.reset_dialogue()
         except (ValueError, RuntimeError, OSError) as error:
             self.status_label.setText(f"无法重置对话：{error}")
             return
+        self._memory_cleared(page)
+
+    def _memory_cleared(self, page):
         page.context_messages = ()
         page.chat_panel.add_message("已重置对话记忆。保留当前扫描进度、修改模式和聊天记录。", is_user=False)
         self.save_session_page(page)
@@ -1022,8 +1119,14 @@ class MainWindow(QMainWindow):
             except (ValueError, RuntimeError, OSError) as error:
                 page.chat_panel.add_message(f"无法切换到新对局：{error}", is_user=False)
                 return
-        latest = None
         page.modifier_panel.unlock()
+        if isinstance(session, BackendSession):
+            self._page_action(
+                page, lambda: session.reset("goal" if new_goal else "run"),
+                lambda _: self._run_cleared(page, session, new_goal),
+                lambda error: self.status_label.setText(f"无法清理上一任务：{error}"),
+            )
+            return
         try:
             if new_goal:
                 session.start_new_goal()
@@ -1032,6 +1135,10 @@ class MainWindow(QMainWindow):
         except (OSError, RuntimeError, ValueError) as error:
             self.status_label.setText(f"无法清理上一任务：{error}")
             return
+        self._run_cleared(page, session, new_goal)
+
+    def _run_cleared(self, page, session, new_goal):
+        latest = None
         page.modification_intent = ""
         page.chat_panel.usage_label.hide()
         page.chat_panel.hide_live_view()
@@ -1050,7 +1157,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText("等待新的修改目标")
             return
         page.modifier_panel.discard_drafts()
-        lister = getattr(session.toolkit.service, "list_modifiers", None)
+        lister = getattr(self._session_service(session), "list_modifiers", None)
         if callable(lister):
             try:
                 modifiers = lister()
@@ -1137,12 +1244,17 @@ class MainWindow(QMainWindow):
             page.chat_panel.set_busy(False)
             if result.modifier is not None:
                 session = self._agent_sessions.get(page.workspace.id)
-                if session is not None and hasattr(session.toolkit.service, "list_modifiers"):
+                if session is not None and hasattr(self._session_service(session), "list_modifiers"):
                     page.modifier_panel.remember_draft()
-                    page.modifier_panel.set_library(session.toolkit.service.list_modifiers(), result.modifier.id)
+                    page.modifier_panel.set_library(self._session_service(session).list_modifiers(), result.modifier.id)
                 page.modifier_panel.show_definition(result.modifier)
                 if self.current_session is page:
-                    self.status_label.setText("修改器已生成，请在右侧输入新数值并应用")
+                    if result.modifier.persistence_status is PersistenceStatus.CANDIDATE:
+                        self.status_label.setText("已保存待验证规则，请先试用，再完成两次重启验证")
+                    elif result.modifier.persistence_status in (PersistenceStatus.VERIFYING, PersistenceStatus.STABLE):
+                        self.status_label.setText(result.modifier.persistence_text())
+                    else:
+                        self.status_label.setText("修改器已生成，请在右侧输入新数值并应用")
             elif page.modifier_panel.current_definition is None:
                 page.modifier_panel.show_waiting_result(
                     "这一轮还没有生成修改器，请根据左侧对话继续补充当前数值。"
@@ -1155,7 +1267,7 @@ class MainWindow(QMainWindow):
             definition = page.modifier_panel.current_definition
             session = self._agent_sessions.get(page.workspace.id)
             if definition is not None and session is not None:
-                reader = getattr(session.toolkit.service, "pending_effect_check_id", None)
+                reader = getattr(self._session_service(session), "pending_effect_check_id", None)
                 if callable(reader):
                     check_id = reader(definition.id)
                     page.modifier_panel.show_effect_check(check_id)
@@ -1328,7 +1440,7 @@ class MainWindow(QMainWindow):
         page.modifier_panel.remember_draft()
         page.modifier_panel.set_apply_busy(True, "正在核对当前数值和定位结果……")
         worker = ModifierValidationWorker(
-            service=session.toolkit.service,
+            service=self._session_service(session),
             modifier_id=definition.id,
             current_values=current_values,
             async_runner=self._async_runner,
@@ -1464,7 +1576,7 @@ class MainWindow(QMainWindow):
             page.modifier_panel.set_apply_busy(True, "正在写入游戏并读回验证……")
         self._apply_quiet = quiet
         worker = ModifierApplyWorker(
-            service=agent_session.toolkit.service,
+            service=self._session_service(agent_session),
             modifier_id=definition.id,
             values=values,
             intent=f"修改 {labels or definition.name}",
@@ -1493,18 +1605,19 @@ class MainWindow(QMainWindow):
         session = self._agent_sessions.get(page.workspace.id)
         if definition is None or check_id is None or session is None:
             return
-        try:
-            result = session.toolkit.service.record_modifier_effect(definition.id, check_id, effective)
-        except (ValueError, RuntimeError, OSError) as error:
-            panel.set_apply_busy(False, str(error))
-            return
-        if isinstance(session, GameAgentSession):
-            session.note_effect("玩家已确认生效" if effective else "玩家已确认无效果")
-        panel.current_definition = result.modifier
-        panel.show_effect_check(None)
-        panel.set_apply_busy(False, result.message)
-        page.chat_panel.add_message(result.message, is_user=False)
-        self.save_session_page(page)
+        def finished(result):
+            if isinstance(session, GameAgentSession):
+                session.note_effect("玩家已确认生效" if effective else "玩家已确认无效果")
+            panel.current_definition = result.modifier
+            panel.show_effect_check(None)
+            panel.set_apply_busy(False, result.message)
+            page.chat_panel.add_message(result.message, is_user=False)
+            self.save_session_page(page)
+
+        self._page_action(
+            page, lambda: self._session_service(session).record_modifier_effect(definition.id, check_id, effective),
+            finished, lambda error: panel.set_apply_busy(False, str(error)),
+        )
 
     def finish_modifier_apply(self, result: ModificationResult) -> None:
         """显示实际写入结果并恢复修改器按钮，完成后返回空。"""
@@ -1601,31 +1714,31 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """保存全部会话并等待后台线程结束，完成后返回空。"""
-        if self._campaign_worker is not None and self._campaign_worker.isRunning():
-            self.status_label.setText("正在核对游戏资源，完成后可关闭窗口")
-            event.ignore()
-            return
         self._stop_token_drain()
         self._lock_timer.stop()
-        if self._agent_worker is not None and self._agent_worker.isRunning():
+        if not self._closing and self._agent_worker is not None and self._agent_worker.isRunning():
             # 关闭窗口时正在分析的这一轮同样算「没做完」，要让下次启动知道。
             self._agent_worker.cancel()
             if self._agent_page is not None:
                 self._note_interrupted(self._agent_page)
+        workers = (
+            self._agent_worker, self._cancelled_worker, self._apply_worker,
+            self._validation_worker, self._campaign_worker,
+        )
+        if self._page_jobs or any(worker is not None and worker.isRunning() for worker in workers):
+            # 在事件循环里等取消回执或已确认的写入收尾，不阻塞重绘或反复保存会话。
+            event.ignore()
+            self._closing = True
+            self.setEnabled(False)
+            self.status_label.setText("正在完成后台操作，稍后自动关闭")
+            QTimer.singleShot(100, self, self.close)
+            return
         active_page = self.current_session
         for _workspace, page in self._sessions_by_workspace_id.values():
             if page is not active_page:
                 self.save_session_page(page)
         if active_page is not None:
             self.save_session_page(active_page)
-        for worker in (
-            self._agent_worker,
-            self._cancelled_worker,
-            self._apply_worker,
-            self._validation_worker,
-        ):
-            if worker is not None and worker.isRunning():
-                worker.wait(3000)
         self._async_runner.shutdown()
         event.accept()
         super().closeEvent(event)
