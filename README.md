@@ -1,319 +1,132 @@
-# AI 万能修改器
+# AI Universal Modifier
 
-<img src="assets/app.png" width="88" align="right" alt="图标">
+<img src="assets/app.png" width="88" align="right" alt="AI Universal Modifier icon">
 
-[![tests](https://github.com/Mangran-mang/AI_Universal_Modifier/actions/workflows/tests.yml/badge.svg)](https://github.com/Mangran-mang/AI_Universal_Modifier/actions/workflows/tests.yml)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![python](https://img.shields.io/badge/python-3.12%2B-blue)](pyproject.toml)
+**English** · [简体中文](README.zh-CN.md)
 
-**面向 Windows 单机游戏的本地 AI 修改器。用一句话说出想改什么，它自己把数值找出来。**
+[![Windows tests](https://github.com/Mangran-mang/AI_Universal_Modifier/actions/workflows/tests.yml/badge.svg)](https://github.com/Mangran-mang/AI_Universal_Modifier/actions/workflows/tests.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](pyproject.toml)
 
-不用记内存地址，不用算指针链，也不用装 Cheat Engine。
+Create and reuse modifiers for single-player games on Windows. Describe what you want to change, follow the prompts in your game, and check the result in play. You can watch the tools work, review proposed file edits, and restore backups.
 
-- 你：「把金币改成 10000」
-- 它：扫描 → 让你照常玩一下 → 收敛到唯一地址 → 生成可复用的修改器
-- 修改存档前逐项确认并备份，资源包还原时检查版本
+**[Download for Windows x64](https://github.com/Mangran-mang/AI_Universal_Modifier/releases/latest)** · [Compatibility](COMPATIBILITY.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
----
+The desktop interface is in **Simplified Chinese**. AI features require an API key for DeepSeek or an OpenAI-compatible provider. The Windows download includes Python.
 
-## 它能做什么
+## Quick start
 
-### 六条修改路线
+1. Download the `AI-Universal-Modifier-*-win64.zip` asset from the [latest release](https://github.com/Mangran-mang/AI_Universal_Modifier/releases/latest). Extract the entire archive to a writable folder on Windows 10 or 11.
+2. Run `AI万能修改器.exe`. Choose a model and enter your API key when prompted. You can change it later under **Model settings** (模型设置).
+3. Click **+** next to **My games** (我的游戏). Select the running game or its installation folder.
+4. Describe your goal. For example, “I want a gold modifier I can reuse after restarting the game.” Choose **Create a persistent modifier** (做成持久修改器) when prompted.
+5. If asked for a new value, play normally, earn or spend some gold, and report the balance you see. When a modifier is ready, apply it from the right panel. Make a purchase to verify that the game actually uses the new balance.
 
-数值藏在哪儿各不相同，所以准备了六条路。它会先侦察，再判断该走哪条。
+Back up important saves first. Use this app only for local single-player games that allow modification. Multiplayer, competitive play, anti-cheat bypasses, and server-controlled values are outside its scope.
 
-| 路线 | 适用情况 | 跨重启 | 验证状态 |
-| --- | --- | --- | --- |
-| **通用内存扫描** | 数值显示在画面上、在运行内存里 | 有规则就能 | 真机通过 |
-| **存档 / 配置文件** | 明文 JSON、INI、CFG | 天然持久 | 待真实游戏验收 |
-| **SQLite 数据库** | `.db` 里的数值列或 JSON 文本列 | 天然持久 | 待真实游戏验收 |
-| **资源包脚本** | 数值规则写在 Unity AssetBundle 的脚本里 | 天然持久 | 真机通过 |
-| **官方模组** | 游戏自带 Lua / GDScript 等模组接口 | 装上即生效 | 真机通过 |
-| **语义适配器** | 已知引擎结构（如 LÖVE/Lua） | 每局重走对象链 | 《小丑牌》可用 |
+**Upgrading** — Close the app and extract the new release into a fresh folder. Back up the old `data\` folder and copy it next to the new executable. Keep the bundled `_internal\` folder with its matching executable.
 
-内存路线内部按优先级生成定位规则，解析时取第一条能成功的：
+## What carries over after a restart?
 
-| 优先级 | 方式 | 说明 |
+| Mode | What happens |
+| --- | --- |
+| **Create a persistent modifier** (做成持久修改器) | The assistant looks for a reusable rule, a supported file edit, or an official mod. If it can only find a temporary value, it stops and explains the limitation. |
+| **Change it once** (只改这一次) | The assistant changes the current value and cannot write game files. The game may still save the new value itself. |
+
+A reusable memory rule lets you **apply a change again**. A game can still reset your balance at the start of a run. If you want every run to start with more gold, ask about the starting amount.
+
+### Verify a memory rule
+
+Try the modifier and confirm its effect. Restart the **game**, click **Verify and restore after restart** (重启后验证并恢复), and enter the current value shown in the game. Repeat on a second independent launch. The app assigns the status from these checks.
+
+| Status in the app | Meaning |
+| --- | --- |
+| 仅当前进程有效 | Only works until the current game process exits. |
+| 等待重启验证 0/2 | A candidate rule is ready for its first restart check. |
+| 等待重启验证 1/2 | One independent restart check passed. |
+| 持久可用 | Both checks passed. The rule can be reused. |
+| 已失效 | The rule no longer matches or the game version changed. |
+
+Use **My modifiers** (我的修改器) to switch between saved entries. **Manage** (管理) lets you rename or delete an entry. Deleting a definition leaves changes already applied to the game in place. Switching games or modifiers releases the current lock. A lock reapplies a value every half second, so a game that recalculates it every frame may override it.
+
+## Supported methods
+
+| Method | Typical use | Evidence and limits |
 | --- | --- | --- |
-| 1 | 模块基址 + 偏移 | 目标本身就在 EXE/DLL 静态区，精确且几乎零成本 |
-| 2 | 多级指针链 | 堆上对象；1~3 级搜索，落空自动再搜 5 级 |
-| 3 | AOB 特征码 | 前两条都失败时的兜底 |
+| Memory search | A number visible during play | Results depend on the game. Reusable rules need restart checks. |
+| Saves and configuration | Plain-text JSON, INI, or CFG fields | Automated tests. Real-game validation pending. |
+| SQLite | Numeric fields or JSON text in a local database | Automated tests. Binary saves need a dedicated adapter. |
+| Unity asset bundles | A starting value defined in a bundled script | Starting gold tested in *Meme Mayhem* 0.24.47. |
+| Official mods | A game exposes a supported mod API | In-run gold tested in *Meme Mayhem* 0.24.47. |
+| Game-specific adapters | A known game or engine data structure | Players have reported success with gold in *Balatro*. Restart verification is incomplete. |
 
-指针链排在 AOB 前面是有意的：AOB 在堆数据上常「今天唯一、重启后不唯一」，
-看着生成了规则，一重启就失效。
+Only one field can be applied at a time. A successful readback alone cannot establish that gameplay changed. See the [compatibility report](COMPATIBILITY.md) for test results and known failures.
 
-### 支持的操作
+## Review and restore file edits
 
-| 你想做的事 | 它怎么做 |
+Save and exit the game before editing its files. Check the game, file path, and proposed change before clicking **Confirm this change** (确认本次改动). Cancelling blocks further AI file edits for the rest of the turn.
+
+- **Saves, configuration, and SQLite** — Open **Backup and restore** (备份与恢复), check the path and timestamp, then select **Restore this backup** (恢复这份备份). This replaces the whole file. The app saves a copy of the current version first and stops if integrity checks fail.
+- **Asset bundles** — Use the asset restore action. Keep the adjacent `.aium-asset` or `.aium-campaign` backup folder. An unexpected version or checksum can block restoration.
+- **Official mods** — Use the uninstall action. Save personal changes first, as uninstalling removes the mod directory and its contents.
+
+Find recent writes and backup paths under **Model settings → Files I changed** (模型设置 → 我改过哪些文件).
+
+## Follow a task
+
+The live view shows tool activity, paths, and results as they arrive. The animation conveys activity rather than a percentage. It makes no extra tool calls.
+
+| Control | Action |
 | --- | --- |
-| 找到数值 | 扫描 → 你自然改变一次 → 报出新数字 → 自动收敛到唯一地址 |
-| 改数值 | 生成修改器，右侧面板填目标值，随时应用 |
-| 一直保持 | 锁定开关每 0.5 秒重写一次，切换游戏或修改器会解除锁定 |
-| 重启后还能用 | 生成定位规则，两次独立启动核对通过后标记「持久可用」 |
-| 改存档 | 预览差异 → 确认并检查游戏已退出 → 备份 → 写入 → 读回核对 |
-| 改资源包 | 解包脚本 → 替换规则原文 → 重打包 → 读回复核 → 可还原 |
-| 装模组 | 按游戏官方 API 生成模组 → 原子写入模组目录 → 可卸载 |
-| 别重复踩坑 | 成功方法和失败原因都落盘，下次同类游戏自动带出 |
+| `Esc` or 收起 | Collapse the live view and keep working. |
+| 停止 | Cancel the turn and close pending confirmations. Work already in progress may need to finish. Completed writes remain in effect. |
+| 回看实况 | Review the last turn until a new one starts. |
+| 轨道上限 | Set the maximum number of animated tracks from 1 to 12. The default is 7. |
+| `Ctrl+B` / `Ctrl+K` | Toggle the game sidebar or search games, folders, and recent chats. |
 
-支持的数据类型：`uint8`、`int16`、`int32`、`int64`、`float`、`double`。
+The session menu lets you turn off animation (显示操作动效) or automatic expansion (自动展开分析实况). After a turn, hover over its timing summary for tool and model timings. Token counts depend on what the provider reports.
 
----
+**Why are there two processes in Task Manager?** One launch starts the desktop interface and a separate worker for model requests, tool calls, and validation. They communicate over a private local pipe. If the worker exits unexpectedly, check the game before continuing. The next action starts a new worker. The app never automatically retries the interrupted request.
 
-## 为什么不用现成修改器
+## Data and privacy
 
-| 优势 | 具体是什么 |
-| --- | --- |
-| **不用懂技术** | 说目标就行；地址、偏移、指针链都由它算 |
-| **六条路线，不是一条** | 可根据游戏情况选择明文存档、资源包脚本、SQLite 或官方模组等方式 |
-| **保护原件** | 文本存档按字节备份，SQLite 保存整库副本，遇到未知版本的资源包会停止还原 |
-| **不注入** | 没有 DLL 注入、远程线程、代码 Hook，不改游戏可执行文件 |
-| **先看清楚再动手** | 没侦察就扫描会被拦下；同一条路失败 5 次强制换路 |
-| **查看记录** | 可在界面查询近期存档、配置和 SQLite 写入记录与备份路径 |
-| **经验会积累** | 同引擎的第二款游戏不用从零开始 |
+- Windows Credential Manager stores your API key. The app keeps settings, conversations, modifiers, task progress, logs, and save backups in `data\`. If the app folder is read-only, it uses `%LOCALAPPDATA%\AI万能修改器\data`.
+- AI requests send relevant conversation history, task details, and tool results to your chosen provider. The app has no telemetry or automatic log uploads.
+- Web search is off by default. If enabled in model settings, queries may be sent to Bing or DuckDuckGo.
+- Deleting a game session removes its local chat history. Game files, backups, and modifier definitions remain on disk. Adding the game again creates a new session.
 
----
+## Run from source
 
-## 它不能做什么
-
-这些是明确不做的范围，不是能力不足：
-
-- **联机、竞技、反作弊**：检测到反作弊组件会直接判定不支持；
-- **服务器端数据**：本地改到的只会是显示副本；
-- **每帧重算的数值**：锁定按 0.5 秒重写，压不住逐帧覆盖；
-- **加密或二进制存档**：需要专用适配器；
-- **一次改多个字段**：目前只支持单字段应用。
-
-还有一点要说清楚：**跨重启能不能用，取决于能否生成稳定的定位规则**。
-模块偏移和指针链可以，绝对地址不行。界面会如实标出每个修改器的状态。
-
----
-
-## 修改器的五种状态
-
-界面不会把没验证过的东西说成永久可用。
-
-| 状态 | 含义 |
-| --- | --- |
-| 仅当前进程有效 | 只有绝对地址，游戏一关就作废 |
-| 等待重启验证 0/2 | 有定位规则，还没在新进程验证 |
-| 等待重启验证 1/2 | 已通过 1 次独立重启验证 |
-| 持久可用 | 已通过 2 次独立游戏进程验证 |
-| 已失效 | 游戏版本变化或规则不再成立 |
-
-状态由程序按实际验证结果写入，模型只能读取和建议，改不了这个状态。
-
----
-
-## 快速开始
-
-**前置条件**：Windows 10/11 x64、Python 3.12+、一个模型 API Key（默认 DeepSeek，也支持兼容 OpenAI 接口的服务）。
+Use Windows x64 and Python 3.12 or 3.13. From the repository root, run the following in PowerShell.
 
 ```powershell
-# 1. 装依赖（uv 或 pip 二选一）
 uv sync
-# python -m venv .venv && .\.venv\Scripts\pip install -r requirements.txt
-
-# 2. 启动
-launch.bat          # 双击也行，无控制台窗口
+.\launch.bat
 ```
 
-排查问题用 `launch-debug.bat`，会保留控制台并显示报错；也可以看 `data\启动错误.log`。
-
-首次启动会让你选模型并填 API Key。**Key 存在 Windows 凭据管理器里，不写进项目文件。**
-
-### 用起来
-
-1. 点「我的游戏」旁的加号，选择游戏进程或安装文件夹；
-2. 在对话里说出目标，比如「我想把金币改成 10000」；
-3. **第一次修改前，软件会弹一次选择**：见下一节；
-4. 按提示在游戏里自然改变一次数值，报出变化后的数字；
-5. 生成修改器后在右侧输入目标值，再通过一次购买或消耗确认效果。
-
-> 不需要特意把数值调成某个"好认"的数字——按平常的方式玩，报出实际值就行。
-
-### AI 分析实况
-
-开始 AI 对话后，「我的游戏」会自动收起，聊天区浮出半透明实况层。操作轨迹来自本轮真实工具调用，文件名、支持的数值字段及预览差异只在工具返回对应信息时显示。底部分析摘要根据操作状态和结果生成，不显示模型内部推理。动效不代表完成百分比，也不会额外打开文件或运行工具。
-
-- 滚轮可查看更早的步骤。按 Esc 或点「收起」切回聊天，本轮仍会继续。要取消任务，请使用输入区的「停止」。
-- 点阵球上的文字来自本轮工具访问或列出的文件。多条短路径首尾相接，绕球旋转一整圈。文字不足一圈时会重复显示。相对路径保留目录，绝对路径只显示文件名。没有路径时显示当前操作。
-- 实况顶部的「轨道上限」默认 7 条，可设为 1–12 条并自动保存。一圈内收到的新路径排不下时，会自动增加轨道。超过上限的路径按顺序播放，小窗口会自动减少轨道数。
-- 收起实况或本轮结束后恢复侧栏。手动切换侧栏后，以你的选择为准。
-- 有工具记录时，点击「回看实况」可查阅上一轮的结果快照。下一轮开始后会替换记录。
-- 在会话「…」菜单里取消「自动展开分析实况」，即可保留精简状态条。关闭「显示操作动效」后，实况可手动打开并以静态形式展示。
-
-### 查找和管理游戏会话
-
-- 左上角侧栏按钮或 `Ctrl+B` 可以收起和展开「我的游戏」。`Ctrl+K` 会展开侧栏并聚焦搜索框。
-- 每页 10 个游戏，可以跨页搜索游戏名、安装目录和每个会话最近 200 条聊天消息。点击聊天匹配项，或按回车打开本页第一项，可定位到最近一条匹配消息。
-- 翻页不会切换当前游戏。历史会话按需加载，新增第 101 个游戏时也会保留较早的会话。
-- 选中游戏后点击左下方垃圾桶，或右键选择「删除游戏会话」。确认后将删除本地会话和聊天记录。游戏文件、存档、备份和修改器文件保留，重新添加游戏将建立新会话，不会自动关联旧备份和修改器。
-
-### 「持久修改器」还是「只改这一次」
-
-肉鸽游戏里，先看货币在新一局开始时是否重置。只想增加本局余额时，可选「只改这一次」。如果想每局都生效，可以先问「能否调整某道具的基础价格」或「能否调整角色的基础属性」。实际支持哪些固定规则取决于游戏。跨局积累的成长货币需要单独确认。
-
-第一次提修改需求时，软件会先问你一句，因为这两种做法差别很大：
-
-| 选择 | 它会怎么做 | 结果 |
-| --- | --- | --- |
-| **做成持久修改器** | 优先检查可复用的规则、存档、资源包脚本和官方模组。AI 不会生成或应用仅当前进程有效的条目 | 内存规则需通过两次独立重启验证。存档改动的范围取决于游戏 |
-| **只改这一次** | 直接改当前数值，不为了跨重启折腾 | AI 不会写入游戏文件，游戏自身仍可能自动保存数值 |
-
-选择会随任务保存。聊天区上方显示修改模式、能识别出的目标、上次报数和当前阶段。程序只把报数作为上次观察，写入前仍需核对。
-
-- 在「…」菜单点「重置对话记忆」可清空提供给模型的旧对话和追问，保留聊天记录、扫描进度和修改模式。
-- 点「更换修改目标」会清空扫描、路线计数和对话记忆，保留本局修改器，下次重新选择模式。
-- 点「我开了新一局」还会清除临时修改器和试用状态，保留可重新验证的规则。
-
-持久修改游戏文件前，请保存并退出游戏。每次操作都会显示游戏名、路径和具体改动。只在核对无误后点「确认本次改动」。取消后本轮不会再接受 AI 的文件修改请求。单次模式只限制 AI 的文件写入，右侧手动安装模组等独立操作仍会单独询问。
-
-经验检索优先参考匹配当前版本和经过玩家实测的记录。明确不匹配的版本会被过滤。试用次数根据近期检索到的同游戏、同版本、同字段和类型记录统计，重复失败会降低排序。旧记录可能缺少版本或试用数据。
-
-如果当前只能定位到本次游戏中的数值，持久模式会拒绝保存临时条目。保存了待验证规则后，先在右侧试用并确认效果，再分别重启游戏两次，每次点「重启后验证并恢复」并填写当时画面上显示的数值。通过后可重复应用，游戏自身仍可能重置数值。
-
----
-
-### 管理同一游戏的多个修改器
-
-右侧「我的修改器」下拉框列出当前游戏的条目。选择另一项会解除原来的锁定，并在当前窗口保留各自的输入草稿。切换回来之后需要手动重新锁定。「管理」可重命名或删除选中项，删除只影响本地定义，已经写入游戏的数值不会自动撤销。
-
-### 恢复存档和配置
-
-1. 保存并退出游戏，打开对应的游戏会话，在右侧选择「备份与恢复」。
-2. 核对操作时间、文件路径、字段和写入结果。恢复会替换整个文件。
-3. 点「恢复这份备份」并确认。程序会先另存当前版本，再校验并恢复。最新记录可用于撤销这次恢复。
-
-清单从近期最多 500 条文件写入记录中筛选当前游戏，显示能找到的备份数量与总大小。支持有完整校验记录的文本存档、配置和 SQLite 文件。原文件出现新进度、备份变化、数据库仍有事务文件，或无法确认原存档目录时会停止。旧记录缺少摘要时仅供查看。资源包仍通过原来的还原入口处理，模组请用卸载功能。
-
-### 查看本轮耗时
-
-完成对话后，输入框上方显示总耗时、工具调用次数和模型报告的 Token 用量。将鼠标停在这一行可查看模型、工具的累计耗时和相同参数的重复调用次数。并行执行时各项时间可能重叠，工具耗时包括等待确认的时间。如果任意一次模型调用缺少用量，界面会显示「Token 未返回」。
-
-## 打包成 exe
-
-不想装 Python 的话，可以打包成独立目录，数据放在 exe 旁边。
+You can also use pip.
 
 ```powershell
-uv pip install --python .\.venv\Scripts\python.exe "pyinstaller>=6.10"
-.\.venv\Scripts\python.exe .\build_exe.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\launch.bat
 ```
 
-产物 `dist\AI万能修改器\`：
+For startup errors, use `.\launch-debug.bat` or check `data\启动错误.log`.
 
-```text
-AI万能修改器\
-├── AI万能修改器.exe     双击启动，不需要 Python
-├── _internal\           Python 运行时、PySide6、UnityPy、langchain
-└── data\                全部数据在这里
-```
-
-| 项 | 说明 |
-| --- | --- |
-| 模式 | 目录模式（`--onedir`），启动快，杀软误报比单文件少 |
-| 数据位置 | 与 exe 同级的 `data\`，整目录复制即可迁移 |
-| 只读位置 | 放在 `Program Files` 等不可写目录时，自动回退到 `%LOCALAPPDATA%\AI万能修改器\data` |
-| 实测体积 | 目录 147 MB，压缩包约 66 MB |
-
-**两点提醒**：
-
-1. 程序会读写其他进程内存，**很容易被杀毒软件误报**，需要加白名单或做代码签名；
-2. 目标游戏若以管理员身份运行，本工具也要用管理员身份启动。
-
----
-
-## 我们会写入哪些文件
-
-程序的数据和对游戏的改动分别保存在以下位置。
-
-**1. 工具自己的 `data\`**
-
-| 文件 | 内容 |
-| --- | --- |
-| `设置.json` | 模型选择（不含 API Key） |
-| `会话记录.json` | 各游戏的对话历史 |
-| `修改器\` | 修改器定义与定位规则 |
-| `经验库.jsonl` / `失败经验.jsonl` | 成功方法与失败记录 |
-| `用户偏好.json` | 跨游戏生效的长期要求，每轮对话自动带上 |
-| `扫描会话\` | 未完成的扫描进度 |
-| `任务状态\` | 每个游戏做到哪一步，重启后 AI 接着做 |
-| `日志\` | 工具调用、只读诊断、写入审计 |
-| `备份\` | 改动游戏文件前的原件 |
-
-**2. 你确认过的游戏文件**
-
-- 只允许游戏安装目录，以及侦察阶段登记过的存档目录（`AppData\LocalLow`、`Roaming`、`Local`、我的文档、Steam `userdata`）；
-- 没登记过的位置直接拒绝，含 `..` 或绝对路径一律不写；
-- 文本存档与 SQLite 的副本保存在 `data\备份\<游戏名>\`，近期记录见 `data\日志\写入审计.jsonl`。
-- 资源包备份在资源文件旁的 `.aium-asset` 或 `.aium-campaign` 目录。还原时如果发现游戏更新、未知改动或备份校验失败，会停止替换。旧备份首次使用时才建立校验基准。
-- 模组安装在游戏对应的模组目录。卸载将删除该模组目录及其内容，个人改动请先另存。
-
-查看方式：主界面「模型设置」→「我改过哪些文件」。
-
----
-
-## 桌面双进程
-
-桌面程序启动后会常驻一个计算进程。任务管理器中出现两个同名程序属于正常现象。前端负责绘制、聊天和确认弹窗，后台按游戏会话管理模型请求、工具调用、修改器和验证进度。两者通过本机私有管道传递请求、进度和结果。
-
-点击停止会取消本轮模型请求并关闭待确认的操作。已经开始的同步任务会先收尾，已完成的写入不会自动撤销。后台意外退出时，界面会提示未确认的结果。请核对游戏状态，下一次操作会重新启动后台，程序不会自动重放上一条请求。
-
-## 目录结构
-
-```text
-src/universal_modifier/
-├── domain/            # 领域模型与抽象端口，不依赖任何框架
-├── application/       # 用例层：扫描、生成、应用、验证、路线规划
-├── infrastructure/    # 具体实现：内存、定位、存档、资源包、模组、Agent
-├── ui/desktop/        # PySide6 桌面界面
-└── bootstrap/         # 组合根，只在这里装配具体依赖
-```
-
-可插拔的三处：**地址定位器**、**资源编解码器**、**分析后端**。
-
----
-
-## 兼容状态
-
-见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。如实说明：
-
-- 《小丑牌》金币：用户确认可用，跨重启未完成两次验证；
-- 《超级键盘侠》开局金币与局内金币模组：实机购买已验证；
-- 指针链、存档、SQLite 路线：有测试覆盖，**尚未在真实游戏上完成验收**。
-
-**「已实现」不等于「已验证」**，本仓库不会把前者写成后者。
-
-想看踩过哪些坑、每个结论的证据，见 [`成功报告.md`](成功报告.md) 与 [`CHANGELOG.md`](CHANGELOG.md)。
-
-Agent 上下文、任务状态与中断处理为什么这样设计，见 [`上下文与任务状态改造复盘.md`](上下文与任务状态改造复盘.md)。
-
----
-
-## 开发与贡献
-
-环境准备、测试、分层约束、新增适配器的步骤，见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+### Test and build
 
 ```powershell
 .\.venv\Scripts\python.exe .\run_tests.py
+.\.venv\Scripts\python.exe .\tools\实况压力测试.py
+.\.venv\Scripts\python.exe -m pip install "pyinstaller>=6.10"
+.\.venv\Scripts\python.exe .\build_exe.py
 ```
 
-集成测试会自己启动受控子进程，只操作自己创建的进程，不碰真实游戏。
+Integration tests launch controlled child processes. The optional stress test measures offscreen Qt paint intervals under simulated load. On-screen performance also depends on your hardware and the game. The build produces a self-contained directory at `dist\AI万能修改器\`.
 
-运行 `.\.venv\Scripts\python.exe .\tools\实况压力测试.py` 可离线对比两种运行方式。脚本在临时目录中模拟持续计算，测量 1120 × 780 的实况窗口在轨道上限为 7 时的绘制频率和帧间隔。测得的是 Qt 离屏绘制频率，实际屏幕流畅度还受硬件和游戏负载影响。
+See [Contributing](CONTRIBUTING.md) for the project structure, testing guidelines, and release workflow.
 
----
+## License
 
-## 隐私
-
-- API Key 存在 Windows 凭据管理器，不写进任何项目文件；
-- 不收集遥测，不上传日志，不联网同步任何数据；
-- 对话记录与任务状态保存在本机。使用 AI 时，相关对话、任务信息与工具返回结果会发给你配置的模型服务。
-- 「模型设置」中的联网检索默认关闭。开启后，AI 可将搜索词发给必应或 DuckDuckGo，返回的公开资料仅供参考。
-
----
-
-## 许可证
-
-Apache-2.0，见 [`LICENSE`](LICENSE)。
-
-仅用于本地单人游戏。请遵守游戏的服务条款与当地法律，不要用于联机、竞技或任何绕过反作弊的场景。
+[Apache License 2.0](LICENSE)

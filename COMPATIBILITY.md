@@ -1,59 +1,40 @@
-# 兼容表
+# Compatibility and test results
 
-本表记录**实际跑过并留下证据**的结果。没有证据的一律写「未验证」，不用推测代替验收。
+**English** · [简体中文](COMPATIBILITY.zh-CN.md)
 
-最后更新于 2026-12-04。
+The results below apply to the listed game versions and fields. A change can read back correctly while the game continues to use a different value. Check the visible result and a gameplay action such as a purchase.
 
-## 定位后端支持情况
+## Recorded results
 
-| 后端 | 适用场景 | 跨重启能力 | 状态 |
+| Game and build | Field | Result | Restart evidence |
 | --- | --- | --- | --- |
-| 模块基址 + 偏移 | 静态数据（配置、全局变量） | 可跨重启 | 已实现，受控进程实测通过 |
-| AOB 特征码 | 目标附近字节相对稳定 | 跨重启，但需唯一命中 | 已实现，受控进程实测通过 |
-| 多级指针链 | 堆上动态对象 | 可跨重启 | 已实现反向搜索（1～3 级，根限模块），**真实游戏未验收** |
-| LuaJIT 表链语义定位 | LÖVE + Lua 游戏 | 每局重新走表链 | 已实现，**真实游戏未验收** |
-| 存档 / 配置文件 | 明文 JSON、INI | 取决于游戏读取方式 | 可按画面数值查找字段，已测试预览、备份和原子提交。**真实游戏未验收** |
-| SQLite 存档 | `.db` / `.sqlite` 里的数值列或文本列 | 天然持久 | 已实现只读探测、整库备份、按行更新与读回；**二进制 BLOB 存档拒绝**，真实游戏未验收 |
-| 内存绝对地址 | 仅当前进程 | 不能跨重启 | 已实现，严格绑定进程身份 |
-| 普通战役开局资源 | 《超级键盘侠》0.24.47 的开局基础金币 | 游戏启动时读取，新开局发放 | 商店扣款与购买后的属性变化均已实测 |
-| 官方本地模组 | 游戏提供单人模组接口时 | 模组文件会保留，游戏启动时加载 | 《超级键盘侠》已验收局内金币增加 |
+| Controlled Python test process | Integer and double values | A purchase went from insufficient funds to success and deducted the correct amount. | Two independent launches passed. |
+| *Balatro* on Steam, executable SHA-256 `0d75fe16…de93f47` | Gold | A player reported success. The adapter still needs formal verification. | Incomplete. The byte pattern was ambiguous after restart. |
+| *Meme Mayhem* 0.24.47 on Steam, asset SHA-256 `d2c5f36b…cfb1050` | Starting gold in a standard run | Started with 10,000 and reached 10,025 after the first fight. Restoring a test copy reproduced the original SHA-256. | After relaunch, a 45-gold purchase reduced the balance from 10,100 to 10,055 and increased energy recovery from 10 to 50. |
+| *Meme Mayhem* 0.24.47 on Steam, x64 | In-run gold via the [official Lua mod API](https://github.com/MemeMayhem/ModExamples/wiki/Api-List#utility) | Gold rose from 0 to 10,000, then reached 10,050 after two fights. | The installed mod loaded on restart. |
+| Other single-player games without a dedicated adapter | Varies | No general success rate available. | Unverified. |
 
-## 游戏兼容记录
+## Coverage by method
 
-| 游戏 | 游戏版本 | 测试字段 | 专用适配器 | 首次应用 | 跨重启 | 备注 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 受控测试进程（自建 Python 子进程） | 每次启动重新生成 | 整数、双精度 | 无 | 通过 | 通过（2 次独立进程） | 受控商店从余额不足到购买成功并正确扣款，确认后保存经验。实际游戏覆盖率待测。 |
-| 《小丑牌》Balatro | Steam 版，EXE SHA-256 `0d75fe16…de93f47` | 金币 | 有（`balatro_lua`） | 未验证 | 未验证 | AOB 路线已实测失败：重启后特征码不唯一 |
-| 《超级键盘侠》Meme Mayhem | Steam 版 0.24.47，原始资源 SHA-256 `d2c5f36b…cfb1050` | 普通对局开局基础金币 | 有（战役资源） | 开局 10,000，首战后 10,025 | 12 月 4 日再次启动后实测消费 | 第 5 战以 45 金币购买「能量回复」。余额 10,100 → 10,055，能量回复 10 → 50。修改器支持还原，副本已验证还原后与原版 SHA-256 一致。 |
-| 《超级键盘侠》Meme Mayhem | Steam 版 0.24.47，Unity IL2CPP，x64 | 单人模组对局内金币 | 有（官方 Lua 模组） | 开局 0 → 10,000，随后两场战斗结算到 10,050 | 第一次安装后重启加载通过 | 商店扣款待验证。修改器右侧可生成，游戏主菜单选择「玩MOD」→「金币训练」。[官方模组 API](https://github.com/MemeMayhem/ModExamples/wiki/Api-List#utility) |
-| 无专用适配器的真实单机游戏 | — | — | 无 | 未测 | 未测 | 待真实验收 |
+- **Memory rules** — Module offsets and unique byte patterns passed controlled-process tests. Pointer chains still require real-game validation. A fixed address expires with the game process.
+- **Game-specific adapters** — The LÖVE/Lua adapter can resolve game data again for each run. The two independent restart checks for *Balatro* remain outstanding.
+- **Save files and configuration** — Tests cover field discovery, previews, backups, and atomic updates of supported plain-text formats. Real-game validation is pending.
+- **SQLite** — Tests cover inspection, database backups, row updates, and readback. Binary BLOB saves are unsupported. Real-game validation is pending.
+- **Asset bundles and official mods** — See the two separate *Meme Mayhem* cases above. Results for starting gold and an active run describe different changes.
 
-## 已确认的失败案例
+## Known failures and limits
 
-| 游戏 | 使用方式 | 现象 | 结论 |
-| --- | --- | --- | --- |
-| 《小丑牌》 | AOB 特征码定位金币 | 重启后「特征码当前不是唯一命中」 | 金币位于 LuaJIT 堆对象，附近字节和指针随 GC 变化，AOB 不适用。这是安全拒绝，不是缺陷 |
-| 《小丑牌》 | 反复重新生成 AOB | 每次重启仍然失败 | 同一原因，继续重试不会恢复 |
-| 《超级键盘侠》 | 通用内存扫描定位普通对局金币 | 两次收敛到单个地址，写入能读回，画面及购买判定均未生效 | 这两次写入均未改变可消费余额。普通对局的开局金币已通过战役资源路径验证。 |
+In *Balatro*, repeatedly regenerating a byte pattern for gold failed after restart. The app declined to apply an ambiguous match. In *Meme Mayhem*, two memory searches each found a single writable value, yet neither affected the displayed or spendable balance.
 
-## 如何补上验收
+The app applies one field at a time. Switching modifiers releases any active lock. Locks update every half second and cannot reliably hold values recalculated every frame. Game restarts invalidate unfinished memory searches. Encrypted and binary saves need dedicated adapters. Server-controlled values are unsupported.
 
-任何一行想从「未验证」变成「已验证」，需要同时满足：
+## Recording a verified result
 
-1. 在目标游戏版本上完成一次真实应用，且游戏画面与实际玩法结果一致；
-2. 跨重启：再启动两个独立游戏进程，每次都用画面当前值核对定位结果；
-3. 在第三个未参与验证的新进程里演示一次离线应用（不调用模型也能用）；
-4. 在 `data/日志/写入审计.jsonl` 和 `data/日志/工具调用.jsonl` 留下记录。
+For a reusable memory modifier, record the following evidence before marking a game and version fully verified in this table.
 
-满足后请更新本表，同时写明分子和分母，例如「首次制作成功率 3/5」。
+1. Apply the change in the target build and confirm its effect in actual gameplay.
+2. On two independent game launches, check the result against the value currently shown on screen.
+3. On a third fresh launch, demonstrate that the saved rule works offline without a model call.
+4. Retain the local logs in `data/日志/写入审计.jsonl` and `data/日志/工具调用.jsonl`. Share only sanitized findings.
 
-## 已知限制
-
-- 同一游戏只支持单字段应用，多地址事务回滚未实现；
-- 界面只显示最近一个修改器，多修改器选择与删除入口未实现；
-- 指针链搜索只覆盖根位于模块范围的链，且每层候选有上限；候选链仍需跨进程验证才算可用；
-- 存档后端只支持明文 JSON、INI 和 SQLite 里的普通字段；加密存档、二进制 BLOB 存档需要专用适配器；
-- 文件修改没有接入右侧面板，目前只能通过对话完成预览和提交；
-- 扫描进度已落盘，但只在游戏进程没有变化时可继续；游戏重启后旧候选作废，需要重新扫描；
-- 数值由服务端托管时，本地只能改到显示副本，锁定也无法绕过服务端校验；
-- 锁定按 0.5 秒间隔重写，无法应对每帧重算的数值。
+Include the build, field, and number of successes out of the total attempts. The extra offline demonstration documents game compatibility beyond the two checks used for the in-app status.

@@ -1,173 +1,69 @@
-# 更新日志
+# Changelog
 
-格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
+**English** · [简体中文](CHANGELOG.zh-CN.md)
+
+The project follows [Semantic Versioning](https://semver.org/) and uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. The [Chinese changelog](CHANGELOG.zh-CN.md) includes additional implementation notes for earlier versions.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+### Changed
+
+- The desktop interface and computation now run in separate processes. A persistent worker handles model calls, tools, and modifier verification. If the worker exits unexpectedly, the next action starts a fresh worker without replaying the interrupted request.
+- The live activity view caches path geometry, limits repaints, and adjusts visual density to reduce stutter under load.
+- The repository now opens in English, with Chinese versions of the README, compatibility report, contribution guide, and changelog.
+
+### Fixed
+
+- Persistent mode rejects temporary and expired modifiers. If no reusable rule is available, the assistant explains the limitation. Memory rules still require checks on two independent game launches.
+- The file confirmation integration test now handles Windows short and long paths to the same temporary file.
+
+### Added
+
+- An offline stress test measures Qt paint frequency and frame intervals during simulated computation.
+
 ## [0.3.0] - 2026-12-13
 
-### 界面与动效
+### Added
 
-- 分析实况改用文件路径环绕点阵球，短路径首尾相接组成完整的文字环，按路径到达速度自动增减轨道。轨道上限默认 7 条，可调整并保存。
-- 浅色和深色主题统一采用靛紫主色。聊天、修改器、菜单和分析实况随主题同步切换。
-- 实况按约 60 帧的目标刷新，加快轨道与点阵运动。展开时预先合成磨砂底图，收起后释放缓存。关闭动效仍保留每秒计时。
-- 修复窄窗口里消息气泡超出可视宽度的问题。
+- A live view of tool activity, animated file paths, adjustable tracks, and a review of the last turn. You can collapse the view, disable animation, or stop the current turn.
+- Search across games, installation folders, and recent messages. Older sessions load on demand. Deleting a session leaves game files and backups intact.
+- A modifier picker with rename, delete, and per-entry input drafts. Switching entries releases the active lock.
+- Backup and restore for supported saves, configuration, and SQLite databases. The app checks file integrity and saves the current version before restoration.
+- Per-turn timing, tool counts, provider-reported token usage, model settings, persistent preferences, and saved task progress.
 
-### AI 操作动效
+### Changed
 
-- 新增半透明「AI 分析实况」。分析时自动收起游戏侧栏，动态展示工具返回的文件名、可识别数值和操作摘要。支持收起、滚轮查看和本轮回顾。
-- 聊天区新增可收起的动态状态条和操作时间线，显示当前动作、工具返回状态、部分文件名及各步耗时。
-- 对话菜单可关闭动画。收起记录、切到其他游戏或本轮结束后暂停动画。面板不额外调用工具或打开外部窗口。
+- AI file edits require confirmation. Cancelling stops further file requests for the turn. One-time mode blocks AI file writes.
+- Web search is opt-in. Prior results are ranked by relevance, version, and verification history. Tool budgets reset each turn.
+- Interrupted work is recorded as incomplete. The next turn receives the previous task state and tool summaries.
 
-### 游戏会话与修改建议
+### Fixed
 
-- 「我的游戏」支持收起和展开，每页显示 10 个游戏，可跨页搜索游戏名、安装目录和聊天内容，点击聊天匹配项可定位到消息。
-- 历史会话按需打开，取消原有的 100 个游戏存档上限。新增删除会话确认，保留游戏文件、存档、备份和修改器文件。
-- 窗口、应用内标识和 Windows 可执行文件统一使用同一份图标。
-- 为肉鸽游戏区分局内货币与跨局货币，想长期生效时优先提示道具基础价格和角色基础属性等固定规则。
-
-### 修改器管理、备份与用量
-
-- 右侧可切换、重命名和删除当前游戏的修改器。输入草稿按条目独立保存到本局结束，切换时停止锁定。
-- 新增「备份与恢复」。恢复存档、配置或 SQLite 前校验游戏归属和文件摘要，恢复前的版本另存为备份。
-- 每轮对话显示耗时、工具调用次数和接口返回的 Token 用量。悬停可查看模型与工具的耗时明细。
-- 修复「思考中」秒数在后台收到首段回复后停住的问题。等待时间会持续更新到正文显示或本轮取消。
-- 修复 Windows 使用短路径时新建的备份可能无法通过恢复校验的问题。
-
-### 写入确认与任务续做
-
-- AI 修改游戏文件前显示路径和改动内容。取消后本轮停止申请，单次模式禁止 AI 写入游戏文件。
-- 文本存档保留原始备份字节，SQLite 备份包含已提交的 WAL 数据。还原资源包前核对当前文件和原始备份。
-- 切换游戏时解除锁定。更换目标保留本局修改器，新对局重新侦察并清除旧路线计数。
-- 玩家原话与界面说明分开处理，任务状态记录目标、上次报数与实际效果。经验检索按版本、验证状态及近期试用情况排序。
-- 联网检索改为在模型设置中主动开启。
-
-### 新增
-
-**界面**
-
-- 「思考中…」气泡显示实时等待秒数，长等待能看出程序没卡死；
-- 输入框在中文输入法组词阶段就收起占位提示，不再和拼音重叠；
-- 模型设置新增生成参数：思考强度（关闭 / 低 / 高 / 最高）、输出上限、每轮上下文条数；
-- 聊天区新增「停止」按钮，可中止当前一轮分析，已完成的步骤保留。
-
-**长期记忆**
-
-- 每轮对话自动带出相关经验、失败记录和用户偏好；
-- 用户偏好记忆：`data\用户偏好.json` 保存跨游戏生效的长期要求，新增 `remember_user_preference` 工具；
-- 偏好文件损坏时改名留档而不是直接覆盖，读取失败时退化为没有偏好，不阻断对话。
-
-**任务进度**
-
-- 新增 `data\任务状态\<工作区>.json`：记录侦察状态、已选路线、失败过的路线、上次扫描和上一轮工具轨迹，重启或换页后自动接着做；
-- 上一轮每个工具的「状态 + 摘要」以进度段落注入下一轮系统提示，不再只剩纯文本问答；
-- 被停止、失败或关窗中断的轮次会标记为「没做完」，下一轮不会当成已完成。
-
-### 变更
-
-- 系统提示第 3 条改为「程序只在高置信命中时才带出，其余情况主动调用 `recall_modification_lessons`」，检索工具重新成为主要通道；
-- 自动带出的经验只在任务名、游戏名或标签命中时才注入，没命中就留空，不再退回最近几条凑数；
-- 失败记录只带出同款游戏或描述命中的条目，不再无条件带出同引擎其他游戏的记录；
-- 全部工具返回统一为「状态：…／摘要：…／下一步：…」格式，工具轨迹据此解析；
-- 工具预算改为每轮重置（40 次调用、12 次扫描按轮次计），不再整个会话累计到上限后锁死；
-- 删除无实现、无调用点的 `LongTermMemory` 协议与 `MemoryItem` 模型，长期记忆由成功经验、失败记录、用户偏好三个专用仓储各自承担；
-- 思考开关和强度只对 DeepSeek 预设下发，自定义模型不附加服务商私有字段；
-- 历史消息条数从固定 16 条改为按模型设置，硬上限 40 条。
-
-### 修复
-
-- 修复「上次扫描还留着」提示只显示在界面上、从未进入模型上下文的问题，现在同时写入页面存档和 Agent 历史；
-- 修复失败或中断的轮次不留痕迹、下一轮重新开始并重复同样调用的问题；
-- 修复工具返回缺少状态前缀时被当成成功、导致重复失败上限失效的问题；
-- 修复经验步骤自带「1. 」前缀时被重复编号成「1. 1.」的问题；
-- 修复经验库只追加不轮转、每轮全量读取的问题，超过 4 MB 后只读文件末尾。
-
-### 工具
-
-- 内置工具从 35 个增加到 37 个（新增用户偏好记忆、联网检索）。
-
----
+- Improved input method handling, narrow-window chat layout, waiting timers, Windows backup paths, and handling of incomplete tool results.
 
 ## [0.2.0] - 2026-12-05
 
-这一版的主线是**把修改路线从一条扩展到六条**，并且让 AI 能自己选路、自己动手。
+### Added
 
-### 新增
+- Expanded support to six methods, including Unity asset bundles, official mods, and SQLite. The app inspects the game before choosing a method.
+- Added value locks, resumable searches, write history, failure records, and support for 8-bit unsigned and 16-bit signed integers.
+- Introduced a standalone Windows build and automated releases from version tags.
 
-**修改路线**
+### Changed
 
-- 游戏资源包路线：解析 Unity AssetBundle，列出容器条目、读取内嵌脚本、替换规则原文、一键还原；
-- 游戏官方模组路线：按游戏官方 API 生成模组，原子安装到模组目录，可卸载；
-- 资源分析后端端口化，UnityPy 作为第一个实现，后续可替换或新增；
-- 路线规划改为候选清单：列出全部路线的可用性、条件、步骤和风险，由模型自行判断；
-- 游戏侦察扩展：资源容器、模组加载器、可用外部分析工具都会报告；
-- 外部分析工具（Il2CppDumper / repak / unluac）说明文档与自动检测。
+- Repeated failures trigger a change of approach. Players can report values from normal play.
+- Asset edits use the original backup as a baseline. Mod installation and removal check ownership.
 
-**存档与数据库**
+### Fixed
 
-- SQLite 后端：结构探测、整库备份（含 WAL/SHM/JOURNAL）、按行更新、二进制存档明确拒绝；
-- 存档路线支持侦察阶段发现的 `LocalLow`、`Roaming`、`Local`、我的文档、Steam `userdata` 目录。
+- Corrected process selection, Qt crashes, open file handles, save discovery performance, pointer search performance, and migration of older asset backups.
 
-**工程能力**
+### Verification
 
-- 修改器支持锁定：按 0.5 秒间隔持续重写，游戏重置后自动补回；
-- 扫描会话持久化：关掉程序再打开可以接着筛选，进程变化则自动作废；
-- 失败经验记忆：记录放弃原因，检索时带出同款与同引擎的失败记录；
-- 写入清单：设置里可查看改过哪些文件、备份在哪、是否成功；
-- 支持打包为独立 exe，数据跟随程序目录，只读位置自动回退到 `%LOCALAPPDATA%`；
-- GitHub Actions 打 tag 自动构建并发布 Release。
-
-**内存类型**
-
-- 新增 `uint8`（0~255）与 `int16`（-32768~32767），覆盖老游戏和小数值。
-
-**工具**
-
-- 内置工具从 27 个增加到 35 个。
-
-### 变更
-
-- **扫描前强制先侦察**：没有调用过 `inspect_game` 和 `plan_route`，`scan_game_value` 直接拒绝，防止"先扫内存再说"的老路；
-- **路线耗尽强制换路**：同一条路线连续失败 5 次后不再接受同类调用，明确提示换路线；
-- 界面区分「开局金币」和「局内余额」：前者只影响新开局初始值，后者需要官方模组，文案与提示都已写清；
-- 流式回复改为加锁缓冲 + 界面定时取用，彻底移除跨线程 Qt 信号；
-- 禁止要求玩家把数值调成指定数字，改为"照常改变一次后报出新数字"；
-- 资源规则补丁始终基于原始备份计算，重复修改不会叠加；
-- 模组安装统一走归属校验，只覆盖和删除本工具装的内容。
-
-### 修复
-
-- 修复把 `UnityCrashHandler64.exe` 当成游戏主程序，导致所有扫描读到空进程；
-- 修复异步线程直接发送 Qt 信号引发的原生崩溃 `0xC0000005`（`QtWidgets.pyd`）；
-- 修复 UnityPy 从路径加载时留住文件句柄，导致资源包原子替换失败；
-- 修复 SQLite 连接未关闭造成的句柄泄漏；
-- 修复存档查找遍历 `AppData\Local` 耗时 38 秒，加入预算与噪声目录剪枝后降到 1 秒；
-- 修复指针链候选爆炸时正则退化，测试耗时从 47 秒降到 2 秒；
-- 修复旧版资源备份目录不兼容，已做布局迁移。
-
-### 已知问题
-
-- 指针链定位、存档路线、SQLite 路线**尚未在真实游戏上完成验收**，只有测试与受控进程覆盖；
-- 《小丑牌》跨重启未完成两次独立验证；
-- 每帧重算的数值无法靠锁定压住；
-- 同一游戏只支持单字段应用，多地址事务回滚未实现；
-- 打包后的 exe 未签名，会被部分杀毒软件误报。
-
-### 已验证
-
-- 《超级键盘侠》Steam 0.24.47：资源包路线设置开局金币，实机购买通过，原包可还原且 SHA-256 一致；
-- 《超级键盘侠》Steam 0.24.47：官方模组路线局内金币，实机可消费；
-- 《小丑牌》：金币修改用户确认可用（跨重启待验证）。
-
----
+- Tested starting gold and in-run gold in *Meme Mayhem* 0.24.47. A player confirmed a gold change in *Balatro*. Cross-restart verification for *Balatro* remains incomplete.
 
 ## [0.1.0] - 2026-11-28
 
-首个可运行版本。
-
-- 内存扫描 → 筛选 → 生成修改器 → 应用 → 读回验证的完整链路；
-- 模块基址 + 偏移、AOB 特征码两种跨重启定位方式；
-- 小丑牌（LÖVE / Lua）语义适配器；
-- 游戏指纹与进程身份绑定，防止游戏更新后误写；
-- 写入审计、调用预算、结构化工具状态；
-- PySide6 桌面界面，支持对话与修改器面板。
+Initial desktop release with chat, memory search, modifier creation and readback, reusable memory rules, a *Balatro* adapter, game identity checks, write auditing, and tool budgets.

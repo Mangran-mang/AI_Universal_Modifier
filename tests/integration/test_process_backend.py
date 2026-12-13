@@ -131,7 +131,7 @@ class ProcessBackendTest(unittest.TestCase):
             else:
                 self.assertIsNotNone(prompt)
                 preview, response = prompt
-                self.assertEqual(preview.path, path)
+                self.assertEqual(preview.path, path.resolve())
                 if choice == "cancel":
                     worker.cancel()
                 response.set_result(choice != "deny")
